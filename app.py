@@ -38,7 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.11.26-monitor.30"
+APP_VERSION = "2026.12.09-monitor.31"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -75,6 +75,11 @@ RETIRED_SELF_MONITORING_SITES = ("sib-monitor-ankori.amvera.io",)
 # TG_ALERTS_ENABLED      — алерты DOWN/UP/задержка (включая скриншоты к ним)
 # TG_SSL_REPORT_ENABLED  — утренний отчёт по SSL (09:00 МСК)
 TG_ALERTS_ENABLED = True
+# Telegram-сообщения о задержке и восстановлении скорости. Временно выключены по умолчанию
+# (инцидент 2026-12-09: массовый спам «ЗАДЕРЖКА» по многим сайтам) до релиза антиспам-защиты.
+# История latency_events, панель и журнал продолжают работать. Включается настройкой
+# tg_latency_alerts_enabled=true в app_settings.
+TG_LATENCY_ALERTS_ENABLED = False
 TG_SSL_REPORT_ENABLED = True
 EMAIL_ALERTS_ENABLED = True  # общий выключатель e-mail оповещений (app_settings)
 EMAIL_ALERT_CFG = {}  # site -> {'enabled', 'recipients', 'after_min', 'on_down', 'on_up'}; обновляется каждый цикл
@@ -1260,6 +1265,15 @@ def ensure_partitions():
 # ============================================================================
 # TELEGRAM
 # ============================================================================
+def _send_latency_msg(text):
+    """Сообщение о задержке/восстановлении скорости: уходит в Telegram только при
+    TG_LATENCY_ALERTS_ENABLED. Иначе только журнал; история задержек не затрагивается."""
+    if not TG_LATENCY_ALERTS_ENABLED:
+        print(f"[LATENCY TG MUTED] {text[:80]}")
+        return False
+    return send_tg_msg(text)
+
+
 def send_tg_msg(text, photo_path=None, category='alert'):
     """Отправка в Telegram с retry (3 попытки) + логированием.
     category: 'alert' — алерты DOWN/UP/задержка (результативно выключаются флагом TG_ALERTS_ENABLED),
@@ -2462,7 +2476,7 @@ def _process_site_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_v
                     _latency_started[site] = slow_since
                     _latency_max[site] = resp_time
                     _db_latency_start(site, slow_since, resp_time)
-                    ok = send_tg_msg(f"🐢 ЗАДЕРЖКА! {site}: {round(resp_time, 2)} сек.")
+                    ok = _send_latency_msg(f"🐢 ЗАДЕРЖКА! {site}: {round(resp_time, 2)} сек.")
                     last_latency_map[site] = True
                 elif pending is None and resp_time > LATENCY_ALERT_THRESHOLD_SECONDS:
                     _latency_streak[site] = (1, datetime.datetime.now())
@@ -2477,7 +2491,7 @@ def _process_site_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_v
                     msg += f" (Задержка длилась: {_downtime_minutes(started_at=started)} мин.)"
                 elif db_minutes:
                     msg += f" (Задержка длилась: {db_minutes} мин.)"
-                ok = send_tg_msg(msg)
+                ok = _send_latency_msg(msg)
                 last_latency_map[site] = False
             elif resp_time > _latency_max.get(site, 0):
                 _latency_max[site] = resp_time
@@ -2551,7 +2565,7 @@ def check_worker():
     print("[WORKER START] check_worker started")
 
     global SITES, KEY_SITES, STDO_SITES, EXTERNAL_SITES
-    global TG_ALERTS_ENABLED, TG_SSL_REPORT_ENABLED
+    global TG_ALERTS_ENABLED, TG_SSL_REPORT_ENABLED, TG_LATENCY_ALERTS_ENABLED
     global EMAIL_ALERTS_ENABLED, EMAIL_ALERT_CFG, EMAIL_SITE_CATEGORY
     _seed_email_alerter()
     last_status = {}
@@ -2608,6 +2622,7 @@ def check_worker():
             # Флаги Telegram-оповещений (изменения применяются на лету, без рестарта)
             TG_ALERTS_ENABLED = str(settings.get('tg_alerts_enabled', 'true')).lower() == 'true'
             TG_SSL_REPORT_ENABLED = str(settings.get('tg_ssl_report_enabled', 'true')).lower() == 'true'
+            TG_LATENCY_ALERTS_ENABLED = str(settings.get('tg_latency_alerts_enabled', 'false')).lower() == 'true'
             EMAIL_ALERTS_ENABLED = str(settings.get('email_alerts_enabled', 'true')).lower() == 'true'
             try:
                 EMAIL_ALERT_CFG, EMAIL_SITE_CATEGORY = load_email_alert_config()
@@ -4017,6 +4032,7 @@ def update_setting(key: str, request: Request, body=Depends(_json_body), auth: b
             'category_external_label',
             'tg_alerts_enabled',
             'tg_ssl_report_enabled',
+            'tg_latency_alerts_enabled',
             'email_alerts_enabled'
         }
         if key not in allowed_keys:
@@ -4028,7 +4044,8 @@ def update_setting(key: str, request: Request, body=Depends(_json_body), auth: b
                 re.compile(value, re.IGNORECASE)
             except re.error as e:
                 return JSONResponse({"status": "error", "msg": f"Invalid regex: {e}"}, status_code=400)
-        if key in ('tg_alerts_enabled', 'tg_ssl_report_enabled', 'email_alerts_enabled'):
+        if key in ('tg_alerts_enabled', 'tg_ssl_report_enabled', 'tg_latency_alerts_enabled',
+                   'email_alerts_enabled'):
             if value.lower() not in ('true', 'false'):
                 return JSONResponse({"status": "error", "msg": "value must be 'true' or 'false'"}, status_code=400)
             value = value.lower()

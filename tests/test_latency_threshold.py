@@ -29,6 +29,7 @@ class LatencyThresholdTests(unittest.TestCase):
             ("_db_latency_start", {}),
             ("_db_latency_update", {}),
             ("_db_latency_end", {"return_value": None}),
+            ("TG_LATENCY_ALERTS_ENABLED", {"new": True}),
         ):
             p = patch.object(app, name, **kwargs)
             value = p.start()
@@ -300,3 +301,32 @@ class LatencyThresholdTests(unittest.TestCase):
         data = dashboard_fixture()
         data["latest"]["offline.example"]["response_time"] = 30
         self.assertNotIn("Задержка ", app._build_body(data))
+
+
+class LatencyTelegramMuteTests(LatencyThresholdTests):
+    """monitor.31: при выключенном флаге задержка фиксируется, но в Telegram не уходит."""
+
+    def setUp(self):
+        super().setUp()
+        p = patch.object(app, "TG_LATENCY_ALERTS_ENABLED", False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_confirmed_latency_and_recovery_are_recorded_but_not_sent(self):
+        for elapsed in (16, 11, 11, 11, 11):
+            self.sample(elapsed)
+        self.db_start.assert_called_once()
+        self.assertTrue(self.latency.get("latency.example"))
+        self.sample(2)
+        self.db_end.assert_called_once()
+        self.assertFalse(self.latency.get("latency.example"))
+        self.telegram.assert_not_called()
+
+    def test_down_alert_still_sent_when_latency_muted(self):
+        for _ in range(6):
+            self.sample(0, status=500)
+        self.assertTrue(any("DOWN" in m for m in self.messages()))
+
+
+for _name in [n for n in dir(LatencyThresholdTests) if n.startswith("test_")]:
+    setattr(LatencyTelegramMuteTests, _name, None)
