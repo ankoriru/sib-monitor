@@ -38,7 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.09-monitor.32"
+APP_VERSION = "2026.12.09-monitor.33"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -384,45 +384,95 @@ _screenshot_rate_limit = {}
 _screenshot_rate_lock = threading.Lock()
 
 
+def _memory_usage_note():
+    """Память контейнера для строки [CHECK SUMMARY]: rss процесса и число
+    процессов Chromium/Playwright. Если они копятся — это утечка (monitor.33)."""
+    rss_mb = None
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss_mb = int(line.split()[1]) // 1024
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    browsers = 0
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmd = f.read(400)
+            except OSError:
+                continue
+            if b"chrom" in cmd or b"playwright" in cmd:
+                browsers += 1
+    except OSError:
+        pass
+    return f"rss={rss_mb if rss_mb is not None else '?'}MiB browser_procs={browsers}"
+
+
+SCREENSHOT_TOTAL_TIMEOUT = 45  # секунд на весь скриншот, включая запуск и закрытие Chromium
+# Не больше одного Chromium одновременно: при массовом падении сайтов параллельные
+# браузеры по 100-200 МиБ быстро упираются в лимит памяти контейнера (512 МиБ).
+_screenshot_lock = threading.Lock()
+
+
 def _take_screenshot_sync(site):
-    """Скриншот одного сайта через Playwright. Делает скриншот через 3 сек после загрузки."""
+    """Скриншот одного сайта через Playwright. Делает скриншот через 3 сек после загрузки.
+
+    Каждый вызов обязан полностью освободить ресурсы: браузер, контекст и
+    служебный процесс Playwright (driver на Node.js). До monitor.33 driver не
+    останавливался (`async_playwright().start()` без `stop()`), и каждый скриншот
+    оставлял в памяти процесс — память росла ступеньками до лимита контейнера."""
     import asyncio as _asyncio
     path = f"debug_{site.replace('/', '_')}_{int(time.time())}.jpg"
 
     async def _shoot():
-        p = await async_playwright().start()
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
-                  "--disable-setuid-sandbox", "--no-zygote"]
-        )
-        context = await browser.new_context(
-            viewport={'width': 1280, 'height': 720},
-            ignore_https_errors=True
-        )
-        try:
-            page = await context.new_page()
+        async with async_playwright() as p:  # __aexit__ останавливает driver Playwright
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
+                      "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
+            )
             try:
-                await page.goto(f"https://{site}", timeout=20000, wait_until="domcontentloaded")
-            except Exception as e:
-                print(f"[SCREEN WARN] {site} goto timeout/error: {e}")
-            await _asyncio.sleep(3)
-            await page.screenshot(path=path, type="jpeg", quality=80)
-            if os.path.exists(path) and os.path.getsize(path) > 1000:
-                print(f"[SCREEN OK] Screenshot saved: {path} ({os.path.getsize(path)} bytes)")
-                return path
-            else:
-                print(f"[SCREEN ERR] {site} screenshot too small or missing")
-                return None
-        finally:
-            await context.close()
-            await browser.close()
+                context = await browser.new_context(
+                    viewport={'width': 1280, 'height': 720},
+                    ignore_https_errors=True
+                )
+                try:
+                    page = await context.new_page()
+                    try:
+                        await page.goto(f"https://{site}", timeout=20000, wait_until="domcontentloaded")
+                    except Exception as e:
+                        print(f"[SCREEN WARN] {site} goto timeout/error: {e}")
+                    await _asyncio.sleep(3)
+                    await page.screenshot(path=path, type="jpeg", quality=80)
+                    if os.path.exists(path) and os.path.getsize(path) > 1000:
+                        print(f"[SCREEN OK] Screenshot saved: {path} ({os.path.getsize(path)} bytes)")
+                        return path
+                    print(f"[SCREEN ERR] {site} screenshot too small or missing")
+                    return None
+                finally:
+                    await context.close()
+            finally:
+                await browser.close()
 
-    try:
-        return _asyncio.run(_shoot())
-    except Exception as e:
-        print(f"[SCREEN ERR] {site}: {type(e).__name__}: {e}")
-        return None
+    async def _shoot_bounded():
+        return await _asyncio.wait_for(_shoot(), timeout=SCREENSHOT_TOTAL_TIMEOUT)
+
+    with _screenshot_lock:
+        try:
+            return _asyncio.run(_shoot_bounded())
+        except Exception as e:
+            print(f"[SCREEN ERR] {site}: {type(e).__name__}: {e}")
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return None
 
 
 def take_screenshot_fast(site, retries=2):
@@ -2844,7 +2894,7 @@ def check_worker():
             _update_worker_heartbeat()
             failed_now = sum(1 for _, st, *_ in results if st != 200)
             cycle_time = round(time.time() - t_start, 1)
-            print(f"[CHECK SUMMARY] checked={len(results)} failed={failed_now} cycle_time={cycle_time}s")
+            print(f"[CHECK SUMMARY] checked={len(results)} failed={failed_now} cycle_time={cycle_time}s {_memory_usage_note()}")
             # Дублируем причины рядом со сводкой: они останутся видны в хвосте логов.
             for result in results:
                 site, status, elapsed, reason = result[:4]
