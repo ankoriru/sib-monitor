@@ -15,6 +15,8 @@ class LatencyThresholdTests(unittest.TestCase):
         app._latency_streak.clear()
         app._latency_started.clear()
         app._latency_max.clear()
+        app._latency_reset_state()
+        self.addCleanup(app._latency_reset_state)
         self.addCleanup(app._latency_max.clear)
         self.addCleanup(app._latency_streak.clear)
         self.addCleanup(app._latency_started.clear)
@@ -49,6 +51,11 @@ class LatencyThresholdTests(unittest.TestCase):
             "latency.example", status, elapsed, 90, 100, True,
             self.last_status, self.fail_count, self.latency,
             {"latency.example": threshold}, self.first_fail)
+
+    def recover(self, elapsed, **kw):
+        """Восстановление подтверждается LATENCY_RECOVERY_CHECKS быстрыми проверками подряд."""
+        for _ in range(app.LATENCY_RECOVERY_CHECKS):
+            self.sample(elapsed, **kw)
 
     def messages(self):
         return [c.args[0] for c in self.telegram.call_args_list]
@@ -154,7 +161,7 @@ class LatencyThresholdTests(unittest.TestCase):
         self.sample(11)
         self.sample(10.01)
         self.assertEqual(self.telegram.call_count, 1)
-        self.sample(10)
+        self.recover(10)
         self.assertEqual(self.telegram.call_count, 2)
         self.assertIn("СКОРОСТЬ ВОССТАНОВЛЕНА", self.telegram.call_args.args[0])
         self.assertFalse(self.latency["latency.example"])
@@ -179,7 +186,7 @@ class LatencyThresholdTests(unittest.TestCase):
             datetime.datetime.now() - datetime.timedelta(minutes=17, seconds=20))
         self.sample(10.5)  # дольше 10 с — задержка продолжается
         self.assertEqual(self.telegram.call_count, 1)
-        self.sample(2)
+        self.recover(2)
         text = self.telegram.call_args.args[0]
         self.assertIn("СКОРОСТЬ ВОССТАНОВЛЕНА", text)
         self.assertIn("Задержка длилась: 17 мин.", text)
@@ -188,12 +195,12 @@ class LatencyThresholdTests(unittest.TestCase):
     def test_short_latency_duration_is_at_least_one_minute(self):
         for _ in range(5):
             self.sample(30)
-        self.sample(1)
+        self.recover(1)
         self.assertIn("Задержка длилась: 1 мин.", self.telegram.call_args.args[0])
 
     def test_recovery_without_known_start_has_no_duration(self):
         self.latency["latency.example"] = True  # задержка была до перезапуска
-        self.sample(1)
+        self.recover(1)
         text = self.telegram.call_args.args[0]
         self.assertIn("СКОРОСТЬ ВОССТАНОВЛЕНА", text)
         self.assertNotIn("длилась", text)
@@ -220,7 +227,7 @@ class LatencyThresholdTests(unittest.TestCase):
         self.sample(0, status=0, threshold=5)
         self.assertTrue(self.latency["latency.example"])
         self.db_end.assert_not_called()
-        self.sample(2, threshold=5)
+        self.recover(2, threshold=5)
         self.assertIn("СКОРОСТЬ ВОССТАНОВЛЕНА", self.messages()[-1])
         self.db_end.assert_called_once_with("latency.example", "recovered")
 
@@ -236,13 +243,13 @@ class LatencyThresholdTests(unittest.TestCase):
         self.db_update.assert_not_called()
         self.sample(25)
         self.db_update.assert_called_once_with("latency.example", 25)
-        self.sample(3)
+        self.recover(3)
         self.db_end.assert_called_once_with("latency.example", "recovered")
 
     def test_restored_latency_uses_db_duration(self):
         self.latency["latency.example"] = True
         self.db_end.return_value = 42
-        self.sample(1)
+        self.recover(1)
         self.assertIn("Задержка длилась: 42 мин.", self.messages()[-1])
 
     def test_dashboard_marks_confirmed_latency_below_start_threshold(self):

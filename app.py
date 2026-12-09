@@ -38,7 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.11.26-monitor.30"
+APP_VERSION = "2026.12.09-monitor.31"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -55,6 +55,37 @@ _latency_streak = {}
 _latency_started = {}
 # Максимальное время отклика текущей задержки (чтобы не писать в БД каждую проверку).
 _latency_max = {}
+# Защита от лавины сообщений о задержке (monitor.31).
+# «Скорость восстановлена» — только после LATENCY_RECOVERY_CHECKS быстрых проверок подряд;
+# одиночная быстрая проверка посреди задержки её не закрывает (нет пар «задержка/восстановлена»).
+LATENCY_RECOVERY_CHECKS = 3
+# По одному сайту — не больше одного сообщения «ЗАДЕРЖКА» за это время; повторная задержка
+# в этом окне фиксируется в истории и на панели, но в Telegram не сообщается (и её окончание тоже).
+LATENCY_SITE_COOLDOWN_MINUTES = 60
+# По всем сайтам — не больше LATENCY_ALERTS_PER_HOUR сообщений «ЗАДЕРЖКА» за скользящий час;
+# при превышении один раз приходит уведомление о паузе.
+LATENCY_ALERTS_PER_HOUR = 5
+# Массовая задержка: если в одном цикле медленно (дольше LATENCY_ALERT_THRESHOLD_SECONDS)
+# отвечает не меньше LATENCY_MASS_MIN_SITES сайтов и не меньше LATENCY_MASS_SHARE от успешно
+# проверенных, вероятна проблема сети или самого мониторинга: сообщения по отдельным сайтам
+# не отправляются, вместо них — одно общее сообщение после LATENCY_CONFIRM_CHECKS таких
+# циклов подряд и одно о завершении после LATENCY_RECOVERY_CHECKS обычных циклов подряд.
+LATENCY_MASS_MIN_SITES = 5
+LATENCY_MASS_SHARE = 0.25
+# Быстрые проверки подряд во время подтверждённой задержки: site -> число.
+_latency_recovery_streak = {}
+# Задержки, о которых в Telegram не сообщалось (окно по сайту, лимит, массовая задержка):
+# их окончание тоже не сообщается.
+_latency_silent = set()
+# Время последнего сообщения «ЗАДЕРЖКА» по сайту.
+_latency_last_alert = {}
+# Время отправленных сообщений «ЗАДЕРЖКА» за последний час (все сайты).
+_latency_alert_times = []
+# Конец паузы, о которой уже сообщили (чтобы уведомление о паузе было одно).
+_latency_pause_notified_until = None
+# Состояние массовой задержки.
+_latency_mass = {"active": False, "streak": 0, "normal": 0, "announced": False,
+                 "since": None, "last_announce": None}
 DEFAULT_HTTP_TIMEOUT = 30  # дольше 30 с без ответа — простой (Offline)
 SSL_CONNECT_TIMEOUT = 8  # было 3 с: медленные сайты ошибочно попадали в «нет данных»
 SSL_FULL_CYCLE_SECONDS = 4 * 3600
@@ -2031,10 +2062,104 @@ def _db_latency_open():
         return {}
 
 
+def _db_latency_recent_alerts(minutes):
+    """Последнее подтверждение задержки по сайтам за окно — окно по сайту переживает перезапуск."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT site, MAX(confirmed_time) FROM latency_events
+            WHERE confirmed_time > %s GROUP BY site
+        """, (datetime.datetime.now() - datetime.timedelta(minutes=minutes),))
+        rows = {r[0]: r[1] for r in cur.fetchall() if r[1] is not None}
+        cur.close()
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f"[LATENCY DB ERR] recent: {type(e).__name__}: {e}")
+        return {}
+
+
+def _latency_reset_state():
+    """Сброс состояния защиты от лавины (для тестов)."""
+    global _latency_pause_notified_until
+    _latency_recovery_streak.clear()
+    _latency_silent.clear()
+    _latency_last_alert.clear()
+    _latency_alert_times.clear()
+    _latency_pause_notified_until = None
+    _latency_mass.update(active=False, streak=0, normal=0, announced=False,
+                         since=None, last_announce=None)
+
+
+def _latency_alert_allowed(site, now=None):
+    """Можно ли отправить «ЗАДЕРЖКА» по сайту: массовая задержка, окно по сайту, лимит в час.
+    Возвращает (True, None) или (False, причина)."""
+    global _latency_pause_notified_until
+    now = now or datetime.datetime.now()
+    if _latency_mass["active"]:
+        return False, "mass"
+    last = _latency_last_alert.get(site)
+    if last is not None and now - last < datetime.timedelta(minutes=LATENCY_SITE_COOLDOWN_MINUTES):
+        return False, "site_cooldown"
+    hour_ago = now - datetime.timedelta(hours=1)
+    _latency_alert_times[:] = [t for t in _latency_alert_times if t > hour_ago]
+    if len(_latency_alert_times) >= LATENCY_ALERTS_PER_HOUR:
+        resume = min(_latency_alert_times) + datetime.timedelta(hours=1)
+        if _latency_pause_notified_until is None or now >= _latency_pause_notified_until:
+            _latency_pause_notified_until = resume
+            send_tg_msg(f"🔕 Слишком много оповещений о задержках: новые сообщения о задержках "
+                        f"приостановлены до {resume.strftime('%H:%M')}. Задержки по-прежнему "
+                        f"фиксируются на панели (вкладка «Инциденты»). DOWN/UP приходят как обычно.")
+        return False, "hourly_limit"
+    return True, None
+
+
+def _latency_observe_cycle(results):
+    """Определяет массовую задержку по результатам одного цикла проверок."""
+    m = _latency_mass
+    ok = [r for r in results if r[1] == 200]
+    # Начало — по порогу задержки (15 с), продолжение — по порогу подтверждения (10 с),
+    # как и у задержки отдельного сайта.
+    limit = LATENCY_CONFIRM_THRESHOLD_SECONDS if m["active"] else LATENCY_ALERT_THRESHOLD_SECONDS
+    slow = [r for r in ok if r[2] > limit]
+    is_mass = bool(ok) and len(slow) >= LATENCY_MASS_MIN_SITES \
+        and len(slow) >= LATENCY_MASS_SHARE * len(ok)
+    now = datetime.datetime.now()
+    if is_mass:
+        m["normal"] = 0
+        m["streak"] += 1
+        if not m["active"]:
+            m["active"] = True
+            m["since"] = now
+            print(f"[LATENCY MASS] start: {len(slow)}/{len(ok)} sites slow")
+        recent = m["last_announce"] is not None and \
+            now - m["last_announce"] < datetime.timedelta(minutes=LATENCY_SITE_COOLDOWN_MINUTES)
+        if not m["announced"] and not recent and m["streak"] >= LATENCY_CONFIRM_CHECKS:
+            m["announced"] = True
+            m["last_announce"] = now
+            send_tg_msg(f"🐢 МАССОВАЯ ЗАДЕРЖКА: {len(slow)} из {len(ok)} сайтов отвечают дольше "
+                        f"{LATENCY_ALERT_THRESHOLD_SECONDS} сек. Вероятна проблема сети или самого "
+                        f"мониторинга. Сообщения о задержке по отдельным сайтам приостановлены.")
+    elif m["active"]:
+        m["normal"] += 1
+        if m["normal"] >= LATENCY_RECOVERY_CHECKS:
+            if m["announced"]:
+                send_tg_msg(f"⚡️ МАССОВАЯ ЗАДЕРЖКА ЗАВЕРШЕНА (длилась: "
+                            f"{_downtime_minutes(started_at=m['since'])} мин.)")
+            print("[LATENCY MASS] end")
+            m.update(active=False, streak=0, normal=0, announced=False, since=None)
+    else:
+        m["streak"] = 0
+    return is_mass
+
+
 def _close_latency_silently(site, last_latency_map, reason):
     """Закрывает задержку без сообщения в Telegram (сайт упал или удалён из мониторинга)."""
     _latency_streak.pop(site, None)
     _latency_max.pop(site, None)
+    _latency_recovery_streak.pop(site, None)
+    _latency_silent.discard(site)
     if last_latency_map.get(site, False) or _latency_started.get(site) is not None:
         _latency_started.pop(site, None)
         last_latency_map[site] = False
@@ -2462,13 +2587,39 @@ def _process_site_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_v
                     _latency_started[site] = slow_since
                     _latency_max[site] = resp_time
                     _db_latency_start(site, slow_since, resp_time)
-                    ok = send_tg_msg(f"🐢 ЗАДЕРЖКА! {site}: {round(resp_time, 2)} сек.")
+                    _latency_recovery_streak.pop(site, None)
+                    allowed, why = _latency_alert_allowed(site)
+                    if allowed:
+                        ok = send_tg_msg(f"🐢 ЗАДЕРЖКА! {site}: {round(resp_time, 2)} сек.")
+                        now = datetime.datetime.now()
+                        _latency_last_alert[site] = now
+                        _latency_alert_times.append(now)
+                        _latency_silent.discard(site)
+                    else:
+                        _latency_silent.add(site)
+                        print(f"[LATENCY SILENT] {site} {round(resp_time, 2)}s — без сообщения ({why})")
                     last_latency_map[site] = True
                 elif pending is None and resp_time > LATENCY_ALERT_THRESHOLD_SECONDS:
                     _latency_streak[site] = (1, datetime.datetime.now())
                     print(f"[LATENCY PENDING] {site} {round(resp_time, 2)}s — начало, подтверждение "
                           f"1/{LATENCY_CONFIRM_CHECKS}")
+            elif resp_time <= LATENCY_RECOVERY_THRESHOLD_SECONDS and \
+                    _latency_recovery_streak.get(site, 0) + 1 < LATENCY_RECOVERY_CHECKS:
+                # Одна быстрая проверка задержку не закрывает — ждём подтверждения.
+                _latency_recovery_streak[site] = _latency_recovery_streak.get(site, 0) + 1
+                print(f"[LATENCY RECOVERY PENDING] {site} {round(resp_time, 2)}s — "
+                      f"{_latency_recovery_streak[site]}/{LATENCY_RECOVERY_CHECKS}")
             elif resp_time <= LATENCY_RECOVERY_THRESHOLD_SECONDS:
+                _latency_recovery_streak.pop(site, None)
+                if site in _latency_silent:
+                    # О задержке не сообщали — и о её окончании не сообщаем.
+                    _latency_silent.discard(site)
+                    _latency_started.pop(site, None)
+                    _latency_max.pop(site, None)
+                    _db_latency_end(site, "recovered")
+                    last_latency_map[site] = False
+                    print(f"[LATENCY END] {site} recovered (без сообщения)")
+                    return
                 started = _latency_started.pop(site, None)
                 _latency_max.pop(site, None)
                 db_minutes = _db_latency_end(site, "recovered")
@@ -2479,9 +2630,12 @@ def _process_site_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_v
                     msg += f" (Задержка длилась: {db_minutes} мин.)"
                 ok = send_tg_msg(msg)
                 last_latency_map[site] = False
-            elif resp_time > _latency_max.get(site, 0):
-                _latency_max[site] = resp_time
-                _db_latency_update(site, resp_time)
+            else:
+                # Медленный ответ во время задержки сбрасывает подтверждение восстановления.
+                _latency_recovery_streak.pop(site, None)
+                if resp_time > _latency_max.get(site, 0):
+                    _latency_max[site] = resp_time
+                    _db_latency_update(site, resp_time)
     except Exception as e:
         print(f"[ERR] {site}: {e}")
 
@@ -2562,6 +2716,10 @@ def check_worker():
     restored_latency = _db_latency_open()
     if restored_latency:
         print(f"[LATENCY] restored open latency for {len(restored_latency)} sites")
+    # Окно по сайту и часовой лимит переживают перезапуск: повторной лавины после рестарта нет.
+    for _site, _t in _db_latency_recent_alerts(LATENCY_SITE_COOLDOWN_MINUTES).items():
+        _latency_last_alert[_site] = _t
+        _latency_alert_times.append(_t)
 
     # Инициализация self-monitoring состояния
     for site in SELF_MONITORING_SITES:
@@ -2662,6 +2820,9 @@ def check_worker():
             latest_data = {r['site']: r for r in cur.fetchall()}
             cur.close()
             conn.close()
+
+            # Массовая задержка (сеть/мониторинг) — до обработки сайтов.
+            _latency_observe_cycle(results)
 
             # Обработка обычных сайтов
             for result in results:
