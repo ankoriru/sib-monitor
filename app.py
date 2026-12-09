@@ -38,7 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.09-monitor.31"
+APP_VERSION = "2026.12.09-monitor.32"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -3608,21 +3608,23 @@ def _admin_page_inner(request, response):
                 <h4 style="margin-top:0;color:#475569;">Telegram оповещения</h4>
                 <p style="font-size:12px;color:#64748b;margin:0 0 8px;">Включают/выключают отправку сообщений ботом. Применяется сразу, без перезапуска.</p>
                 <div class="tg-toggle-row">
-                    <input type="checkbox" id="setting-tg-alerts" checked>
+                    <input type="checkbox" id="setting-tg-alerts" checked onchange="saveToggle('tg_alerts_enabled', this)">
                     <label for="setting-tg-alerts">🚨 Алерты при падении / восстановлении / задержке сайтов</label>
                 </div>
                 <div class="tg-toggle-row" style="border-bottom:none;">
-                    <input type="checkbox" id="setting-tg-ssl" checked>
+                    <input type="checkbox" id="setting-tg-ssl" checked onchange="saveToggle('tg_ssl_report_enabled', this)">
                     <label for="setting-tg-ssl">🔔 Утренний отчёт по SSL-сертификатам (09:00 МСК)</label>
                 </div>
+                <div id="tg-toggle-msg" style="font-size:12px;margin-top:6px;"></div>
             </div>
             <div style="background:#f8fafc;padding:15px;border-radius:8px;border:1px solid #e2e8f0;">
                 <h4 style="margin-top:0;color:#475569;">E-mail оповещения</h4>
                 <p style="font-size:12px;color:#64748b;margin:0 0 8px;">Адреса, время простоя и переключатель задаются для каждого сайта на вкладке «Сайты». Здесь — общий выключатель и проверка доставки.</p>
                 <div class="tg-toggle-row">
-                    <input type="checkbox" id="setting-email-alerts" checked>
+                    <input type="checkbox" id="setting-email-alerts" checked onchange="saveToggle('email_alerts_enabled', this)">
                     <label for="setting-email-alerts">📧 Отправлять письма об инцидентах и восстановлении</label>
                 </div>
+                <div id="email-toggle-msg" style="font-size:12px;margin-top:6px;"></div>
                 <div id="email-smtp-status" style="font-size:12px;color:#475569;margin:8px 0;">Почтовый сервер: проверка...</div>
                 <div style="display:flex;gap:6px;">
                     <input type="text" id="email-test-to" placeholder="sap_sm@sibur.ru" aria-label="Адрес для тестового письма"
@@ -3801,6 +3803,38 @@ def _admin_page_inner(request, response):
                 resultDiv.innerHTML = '<span style="color:#dc2626">Ошибка: ' + (d.msg || 'Неизвестная ошибка') + '</span>';
             }
         } catch(e) { resultDiv.innerHTML = '<span style="color:#dc2626">Ошибка сети</span>'; }
+    }
+    // Переключатели оповещений сохраняются сразу при клике (monitor.32).
+    window.saveToggle = async function(key, el) {
+        var msgId = key === 'email_alerts_enabled' ? 'email-toggle-msg' : 'tg-toggle-msg';
+        var msg = document.getElementById(msgId);
+        var wanted = el.checked;
+        el.disabled = true;
+        msg.style.color = '#475569';
+        msg.textContent = 'Сохранение...';
+        try {
+            var r = await fetch('/api/settings/' + key, {credentials: 'include',
+                method: 'PUT', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({value: wanted ? 'true' : 'false'})
+            });
+            var d = await r.json().catch(function(){ return {}; });
+            if (!r.ok || d.status !== 'ok') throw new Error(d.msg || ('HTTP ' + r.status));
+            // Проверяем, что значение действительно записано.
+            var cr = await fetch('/api/settings', {credentials: 'include'});
+            var cd = await cr.json();
+            var saved = cd.settings && cd.settings[key] === (wanted ? 'true' : 'false');
+            if (!saved) throw new Error('значение не подтвердилось');
+            msg.style.color = '#15803d';
+            msg.textContent = wanted ? 'Включено и сохранено' : 'Выключено и сохранено';
+            setTimeout(function(){ msg.textContent = ''; }, 3000);
+        } catch(e) {
+            el.checked = !wanted;
+            msg.style.color = '#dc2626';
+            msg.textContent = 'Не сохранено: ' + e.message;
+            console.error('saveToggle error:', key, e);
+        } finally {
+            el.disabled = false;
+        }
     }
     window.saveSettings = async function() {
         var msg = document.getElementById('settings-msg');
