@@ -38,7 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.09-monitor.33"
+APP_VERSION = "2026.12.24-monitor.34"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -98,9 +98,9 @@ TIMEOUT_EXPERIMENT_SITES = (
 )
 
 SELF_MONITORING_SITES = [
-    "sib-monitor-ankori.msk1.amvera.tech"
+    "sib-monitor-ankori.msk1.amvera.io"
 ]
-RETIRED_SELF_MONITORING_SITES = ("sib-monitor-ankori.amvera.io",)
+RETIRED_SELF_MONITORING_SITES = ("sib-monitor-ankori.amvera.io", "sib-monitor-ankori.msk1.amvera.tech")
 
 # --- Флаги Telegram-оповещений (читаются из app_settings, обновляются каждый цикл воркера) ---
 # TG_ALERTS_ENABLED      — алерты DOWN/UP/задержка (включая скриншоты к ним)

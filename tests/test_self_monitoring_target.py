@@ -11,8 +11,9 @@ from psycopg2 import sql
 import app
 
 
-CURRENT = "sib-monitor-ankori.msk1.amvera.tech"
+CURRENT = "sib-monitor-ankori.msk1.amvera.io"
 RETIRED = "sib-monitor-ankori.amvera.io"
+RETIRED_TECH = "sib-monitor-ankori.msk1.amvera.tech"
 
 
 class SelfMonitoringTargetTests(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +33,11 @@ class SelfMonitoringTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0][0], CURRENT)
         return results[0]
+
+    def test_blocked_tech_domain_is_retired(self):
+        self.assertIn(RETIRED_TECH, app.RETIRED_SELF_MONITORING_SITES)
+        self.assertIn(RETIRED, app.RETIRED_SELF_MONITORING_SITES)
+        self.assertNotIn(RETIRED_TECH, app.SELF_MONITORING_SITES)
 
     async def test_current_hostname_is_checked(self):
         self.assertEqual((await self.probe())[1], 200)

@@ -1,6 +1,6 @@
 === ПОЛНОЕ ОПИСАНИЕ ФУНКЦИОНАЛА ===
 
-Версия: 2026.12.09-monitor.33
+Версия: 2026.12.24-monitor.34
 Обновляется при каждом релизе (правило RULES.md). История изменений — CHANGELOG.md,
 порядок проверок релиза — QA_QC.md.
 
@@ -70,7 +70,7 @@
    |  | PostgreSQL (управляемая БД Amvera)          |                                  |
    |  +---------------------------------------------+                                  |
    +-----------------------------------------------------------------------------------+
-        |  https://sib-monitor-ankori.msk1.amvera.tech  (TLS на стороне Amvera)
+        |  https://sib-monitor-ankori.msk1.amvera.io  (TLS на стороне Amvera)
         v
    Пользователи (браузер)     Исходящие: сайты :443, api.globalping.io, api.telegram.org,
                               WHOIS :43, AIA-серверы УЦ (http), SMTP-сервер (587/465)
@@ -275,11 +275,11 @@
    - 🧪 Тест скриншот: по кнопке (rate limit 30 сек/сайт)
    - Retry 3x, exponential backoff, логирование каждого вызова
 
-7. SELF-MONITORING (https://sib-monitor-ankori.msk1.amvera.tech/)
+7. SELF-MONITORING (https://sib-monitor-ankori.msk1.amvera.io/)
    - Изолирован: не в KPI "Доступно", не в общей таблице dashboard, не в группах
    - Проверка: любой HTTP-ответ = Online (200), только timeout = Offline (0)
    - Алерты: порог 10 мин, помечены [SELF-MONITORING] в Telegram
-   - Прежний адрес amvera.io отключается при старте; его история сохраняется.
+   - Прежние адреса (sib-monitor-ankori.amvera.io и sib-monitor-ankori.msk1.amvera.tech, заблокирован reg.ru 24.12.2026) отключаются при старте; их история сохраняется.
    - Новый адрес проверяется по корневой странице; запрос авторизации (401) также означает Online.
    - Первичная очистка SM выполняется только один раз по маркеру sm_cleanup_v1, не при каждом старте.
    - Fallback Online: если нет в БД — показывает status=200

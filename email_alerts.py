@@ -30,7 +30,7 @@ MAX_AFTER_MIN = 1440
 MAX_RECIPIENTS = 20
 RETRY_SECONDS = 300  # повтор неудачной отправки не чаще раза в 5 минут
 PRODUCT_NAME = "Мониторинг сайтов СИБУР"
-DEFAULT_DASHBOARD_URL = "https://sib-monitor-ankori.msk1.amvera.tech/"
+DEFAULT_DASHBOARD_URL = "https://sib-monitor-ankori.msk1.amvera.io/"
 
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$")
 

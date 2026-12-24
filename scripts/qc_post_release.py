@@ -6,7 +6,7 @@
 
 Пример:
     QC_BASIC_AUTH=user:pass python3 scripts/qc_post_release.py \
-        --url https://sib-monitor-ankori.msk1.amvera.tech \
+        --url https://sib-monitor-ankori.msk1.amvera.io \
         --expect-version 2026.11.08-monitor.10 --baseline .qc/baseline.json
 
 Без QC_BASIC_AUTH запрос уходит без заголовка авторизации (например, когда его

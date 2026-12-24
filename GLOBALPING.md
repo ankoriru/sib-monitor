@@ -1,7 +1,7 @@
 # Резервная проверка Globalping
 
-Версия: 2026.12.09-monitor.33. Рабочая публикация: существующее приложение
-sib-monitor в Amvera Moscow-1, домен https://sib-monitor-ankori.msk1.amvera.tech/.
+Версия: 2026.12.24-monitor.34. Рабочая публикация: существующее приложение
+sib-monitor в Amvera Moscow-1, домен https://sib-monitor-ankori.msk1.amvera.io/.
 
 ## Область применения
 
