@@ -411,6 +411,7 @@ class Forbidden403FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0][1], 702)
         self.assertTrue(rows[0][4]["external"]["waf"])
         self.assertIn("защиты сайта", rows[0][3])
+        self.assertIn("Globalping: HTTP 403: ответ защиты сайта", rows[0][3])
         self.assertEqual(app._public_check_error({"status": 702, "check_details": rows[0][4]}),
                          "HTTP 403: ответ защиты сайта, доступность не подтверждена")
 

@@ -420,7 +420,8 @@ class ExternalChecker:
                      "unknown": "Доступность не подтверждена"}[external["verdict"]]
             if external.get("waf"):
                 label = "Ответ защиты сайта (WAF), доступность не подтверждена"
-            specifics = sorted({p["reason"] for p in external["probes"] if p["status"] != UNKNOWN})
+            specifics = sorted({p["reason"] for p in external["probes"]
+                                if p["status"] != UNKNOWN or p.get("waf")})
             note = (f"{label}. Amvera: {reason}. Globalping: "
                     f"{', '.join(specifics) or external.get('api_error', 'нет HTTP-ответа')}. "
                     f"Измерение: {external['checked_at']}"
