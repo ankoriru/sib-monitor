@@ -38,7 +38,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.09-monitor.33"
+APP_VERSION = "2026.12.28-monitor.34"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -1678,6 +1678,8 @@ def _public_check_error(value):
     if (value.get("check_details") or {}).get("source") != "globalping":
         return value.get("check_error")
     if status == CHECK_UNKNOWN:
+        if ((value.get("check_details") or {}).get("external") or {}).get("waf"):
+            return "HTTP 403: ответ защиты сайта, доступность не подтверждена"
         return "Не удалось получить результат проверки"
     if status == 703:
         return "TLS: сертификат не прошёл проверку"

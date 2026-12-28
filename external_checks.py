@@ -46,6 +46,30 @@ def network_failure(status, reason):
     ))
 
 
+FORBIDDEN = 403
+_PROTECTION_MARKERS = re.compile(
+    r"transaction id\s*:|request id\s*:|support id|incident id|event id\s*:|reference\s*#"
+    r"|attention required|cloudflare|ddos-guard|qrator|incapsula|imperva|akamai"
+    r"|request (was )?blocked|access denied by|web application firewall|\bwaf\b"
+    r"|запрос заблокирован|доступ заблокирован")
+_PROTECTION_MAX_BODY = 4096
+
+
+def fallback_eligible(status, reason):
+    """Globalping запускается при сетевой недоступности и при HTTP 403 из сети монитора.
+    403 часто отдаёт защита сайта (WAF/anti-bot) адресам дата-центров, а не сам сайт."""
+    return network_failure(status, reason) or status == FORBIDDEN
+
+
+def protection_block(body):
+    """Короткий ответ 403 с признаками защиты сайта (WAF/anti-bot): номер события,
+    имя сервиса защиты. Обычная страница 403 приложения сюда не попадает."""
+    if not isinstance(body, str):
+        return False
+    text = body.strip().lower()
+    return 0 < len(text) <= _PROTECTION_MAX_BODY and bool(_PROTECTION_MARKERS.search(text))
+
+
 def public_site(site):
     """Accept only public DNS names and non-sensitive paths from the active roster.
 
@@ -218,6 +242,11 @@ def parse_measurement(data, host, path, verify_ssl, pattern):
                 row["reason"] = "Ожидается проверка страницы перенаправления"
             else:
                 row["reason"] = "Нельзя безопасно проверить перенаправление"
+        elif http == FORBIDDEN and protection_block(result.get("rawBody")):
+            # Защита сайта отвечает и внешним точкам: доступность не подтверждена,
+            # но это не простой сайта.
+            row.update(status=UNKNOWN, waf=True,
+                       reason="HTTP 403: ответ защиты сайта, доступность не подтверждена")
         elif http not in (200, 401):
             row.update(status=http, reason=f"HTTP {http}")
         elif http == 401:
@@ -330,11 +359,14 @@ class ExternalChecker:
                             response_time=good["response_time"], checked_at=min(times),
                             probes=rows, measurements=ids, cached=False)
         explicit = next((r for r in rows if r["status"] != UNKNOWN), None)
-        return dict(verdict="error" if explicit else "unknown",
-                    status=explicit["status"] if explicit else UNKNOWN,
-                    response_time=explicit["response_time"] if explicit else 0,
-                    checked_at=min(times) if times else utcnow(),
-                    probes=rows, measurements=ids, cached=False)
+        result = dict(verdict="error" if explicit else "unknown",
+                      status=explicit["status"] if explicit else UNKNOWN,
+                      response_time=explicit["response_time"] if explicit else 0,
+                      checked_at=min(times) if times else utcnow(),
+                      probes=rows, measurements=ids, cached=False)
+        if not explicit and any(r.get("waf") for r in rows):
+            result["waf"] = True
+        return result
 
     async def get(self, session, site, verify_ssl=True, pattern=None):
         key = (site, verify_ssl, pattern.pattern if pattern else None,
@@ -375,7 +407,7 @@ class ExternalChecker:
 
         async def one(row):
             site, status, elapsed, reason = row
-            if site not in self.allowed_sites or not network_failure(status, reason):
+            if site not in self.allowed_sites or not fallback_eligible(status, reason):
                 return row
             direct = dict(status=status, response_time=elapsed, error=reason,
                           checked_at=utcnow(), url="https://" + site)
@@ -386,6 +418,8 @@ class ExternalChecker:
             label = {"available": "Доступен из внешней точки",
                      "error": "Ошибка внешней проверки",
                      "unknown": "Доступность не подтверждена"}[external["verdict"]]
+            if external.get("waf"):
+                label = "Ответ защиты сайта (WAF), доступность не подтверждена"
             specifics = sorted({p["reason"] for p in external["probes"] if p["status"] != UNKNOWN})
             note = (f"{label}. Amvera: {reason}. Globalping: "
                     f"{', '.join(specifics) or external.get('api_error', 'нет HTTP-ответа')}. "
@@ -394,6 +428,7 @@ class ExternalChecker:
             if not ssl_map.get(site, True):
                 note += ". TLS-проверка отключена в настройках сайта"
             print(f"[GLOBALPING] {site} verdict={external['verdict']} "
+                  f"waf={bool(external.get('waf'))} "
                   f"status={external['status']} cached={external['cached']} "
                   f"target={site} "
                   f"measurements={','.join(external['measurements'])} "

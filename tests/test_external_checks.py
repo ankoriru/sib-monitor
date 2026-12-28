@@ -179,7 +179,7 @@ class CheckerTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_success_and_unapproved_site_do_not_call_api(self):
         self.checker.get = AsyncMock()
         rows = [(HOST, 200, .1, None), ("other.test", 0, 30, "Таймаут: запрос"),
-                ("tms.sibur.ru", 403, .1, "HTTP 403"),
+                ("tms.sibur.ru", 502, .1, "HTTP 502"),
                 ("srm.sibur.ru", 0, 1, "TLS: ошибка")]
         self.assertEqual(await self.checker.apply(self.session, rows, {}, set(), None), rows)
         self.checker.get.assert_not_awaited()
@@ -358,3 +358,84 @@ class PersistenceAndPresentationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+WAF_BODY = "Forbidden\nTransaction ID: 01a2bd65-ecc4-712f-8009-e61744a32cd3\n"
+
+
+class Forbidden403FallbackTests(unittest.IsolatedAsyncioTestCase):
+    """HTTP 403 из сети монитора проверяется через Globalping; ответ защиты сайта — не простой."""
+
+    def setUp(self):
+        self.checker = ec.ExternalChecker()
+        self.session = MagicMock()
+
+    def test_403_eligible_other_http_errors_not(self):
+        self.assertTrue(ec.fallback_eligible(403, "HTTP 403: доступ запрещён"))
+        self.assertTrue(ec.fallback_eligible(0, "Таймаут: запрос"))
+        for status, reason in [(502, "HTTP 502"), (404, "HTTP 404"), (701, "Content Match"),
+                               (0, "TLS: ошибка"), (200, None)]:
+            with self.subTest(status=status):
+                self.assertFalse(ec.fallback_eligible(status, reason))
+
+    def test_protection_signature(self):
+        for body in (WAF_BODY, "Request blocked. Support ID: 123", "Attention Required! | Cloudflare",
+                     "Запрос заблокирован. Request ID: 2024-05-01"):
+            with self.subTest(body=body):
+                self.assertTrue(ec.protection_block(body))
+        for body in (None, "", "<h1>403 Forbidden</h1>", "У вас нет прав на эту страницу",
+                     "x" * 5000 + " transaction id: 1"):
+            with self.subTest(body=str(body)[:30]):
+                self.assertFalse(ec.protection_block(body))
+
+    def test_waf_403_is_unknown_plain_403_is_error(self):
+        row = parsed(measurement(403, body=WAF_BODY))
+        self.assertEqual(row["status"], 702)
+        self.assertTrue(row["waf"])
+        self.assertNotIn("Transaction", str(row))  # тело не сохраняется
+        self.assertEqual(parsed(measurement(403, body="<h1>403 Forbidden</h1>"))["status"], 403)
+
+    async def test_direct_403_external_success_is_online(self):
+        self.checker.measurement = AsyncMock(return_value=("testMeasurement", measurement()))
+        rows = await self.checker.apply(
+            self.session, [(HOST, 403, .1, "HTTP 403: доступ запрещён")], {HOST: True}, set(), None)
+        self.checker.measurement.assert_awaited_once()
+        self.assertEqual(rows[0][1], 200)
+        self.assertEqual(rows[0][4]["direct"]["status"], 403)
+
+    async def test_direct_403_external_waf_is_not_downtime(self):
+        self.checker.measurement = AsyncMock(
+            return_value=("testMeasurement", measurement(403, body=WAF_BODY)))
+        rows = await self.checker.apply(
+            self.session, [(HOST, 403, .1, "HTTP 403: доступ запрещён")], {HOST: True}, set(), None)
+        self.assertEqual(rows[0][1], 702)
+        self.assertTrue(rows[0][4]["external"]["waf"])
+        self.assertIn("защиты сайта", rows[0][3])
+        self.assertEqual(app._public_check_error({"status": 702, "check_details": rows[0][4]}),
+                         "HTTP 403: ответ защиты сайта, доступность не подтверждена")
+
+    async def test_direct_403_external_plain_403_stays_error(self):
+        self.checker.measurement = AsyncMock(
+            return_value=("testMeasurement", measurement(403, body="<h1>403 Forbidden</h1>")))
+        rows = await self.checker.apply(
+            self.session, [(HOST, 403, .1, "HTTP 403: доступ запрещён")], {HOST: True}, set(), None)
+        self.assertEqual(rows[0][1], 403)
+        self.assertFalse(rows[0][4]["external"].get("waf"))
+
+    async def test_other_http_errors_do_not_call_api(self):
+        self.checker.measurement = AsyncMock()
+        row = (HOST, 502, .1, "HTTP 502: ошибка шлюза")
+        self.assertEqual(await self.checker.apply(self.session, [row], {HOST: True}, set(), None), [row])
+        self.checker.measurement.assert_not_awaited()
+
+    def test_waf_unknown_opens_no_incident_and_no_alert(self):
+        details = {"source": "globalping", "external": {"waf": True, "cached": False}}
+        with patch.object(app, "batch_buffer", []), \
+                patch.object(app, "send_tg_msg") as tg, \
+                patch.object(app, "_db_incident_start") as start, \
+                patch.object(app, "_email_observe") as email:
+            fails = {HOST: 4}
+            app._process_site_result(HOST, 702, 0, 30, 100, True, {HOST: 200}, fails, {},
+                                     {HOST: 5}, {}, "ответ защиты", details)
+            self.assertEqual(fails[HOST], 0)
+            tg.assert_not_called(); start.assert_not_called(); email.assert_not_called()
