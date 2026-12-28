@@ -476,6 +476,7 @@ def _take_screenshot_sync(site):
             return None
 
 
+BROWSER_LOCK_WAIT = 5  # секунд ожидания, если Chromium занят скриншотом
 BROWSER_CHECK_TIMEOUT = 45  # секунд на всю браузерную проверку, включая запуск и закрытие
 # Обычный User-Agent Chromium из образа Playwright 1.42 без признака «HeadlessChrome».
 BROWSER_CHECK_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -528,8 +529,13 @@ def _browser_probe_sync(site, verify_ssl=True):
             finally:
                 await browser.close()
 
-    with _screenshot_lock:
+    # Браузер занят скриншотом — не ждём, чтобы не задерживать HTTP-цикл; повтор в следующем цикле.
+    if not _screenshot_lock.acquire(timeout=BROWSER_LOCK_WAIT):
+        raise RuntimeError(browser_checks.BUSY)
+    try:
         return _asyncio.run(_asyncio.wait_for(_probe(), timeout=BROWSER_CHECK_TIMEOUT))
+    finally:
+        _screenshot_lock.release()
 
 
 def browser_probe(site, verify_ssl=True):

@@ -16,6 +16,7 @@ ENABLED = os.getenv("BROWSER_CHECK_ENABLED", "true").lower() == "true"
 INTERVAL = 600        # не чаще раза в 10 минут на сайт
 MAX_PER_CYCLE = 1     # не больше одного запуска браузера за HTTP-цикл
 CONTENT_MISMATCH = 701
+BUSY = "browser_busy"  # Chromium занят скриншотом: результат не кэшируется, повтор в следующем цикле
 
 
 def utcnow():
@@ -62,6 +63,9 @@ class BrowserChecker:
             status, reason = interpret(probe.get("http"), probe.get("body"), pattern)
             elapsed = probe.get("elapsed") or 0
         except Exception as exc:
+            if str(exc) == BUSY:
+                return dict(status=ec.UNKNOWN, reason="Браузер занят, проверка в следующем цикле",
+                            response_time=0, checked_at=utcnow(), cached=False)
             status, reason, elapsed = ec.UNKNOWN, f"Ошибка браузерной проверки ({type(exc).__name__})", 0
         result = dict(status=status, reason=reason, response_time=elapsed,
                       checked_at=utcnow(), cached=False)

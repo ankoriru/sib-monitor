@@ -201,9 +201,23 @@ class ProbeTests(unittest.TestCase):
                 app.browser_probe(SITE)
         self.assertEqual(log[-3:], ["context.close", "browser.close", "driver.stop"])
 
-    def test_probe_uses_screenshot_lock(self):
-        import inspect
-        self.assertIn("with _screenshot_lock", inspect.getsource(app._browser_probe_sync))
+    def test_probe_uses_screenshot_lock_without_waiting(self):
+        log = []
+        with mock.patch.object(app, "async_playwright", self._fake(log)), \
+                mock.patch.object(app, "BROWSER_LOCK_WAIT", 0.05):
+            with app._screenshot_lock:  # идёт скриншот
+                with self.assertRaises(RuntimeError) as err:
+                    app.browser_probe(SITE)
+        self.assertEqual(str(err.exception), bc.BUSY)
+        self.assertEqual(log, [])  # Chromium не запускался
+
+    def test_busy_browser_not_cached(self):
+        def busy(site, verify):
+            raise RuntimeError(bc.BUSY)
+        checker = bc.BrowserChecker(busy)
+        row = checker.apply([waf_row()], {}, set(), None)[0]
+        self.assertEqual(row[1], 702)
+        self.assertEqual(checker.cache, {})
 
 
 if __name__ == "__main__":
