@@ -152,7 +152,7 @@ class ProcessingTests(unittest.TestCase):
 class ProbeTests(unittest.TestCase):
     """Chromium закрывается всегда; используется общий замок со скриншотами."""
 
-    def _fake(self, log, status=200, fail_goto=False):
+    def _fake(self, log, status=200, fail_goto=False, hang_launch=False):
         class Resp:
             def __init__(self, st): self.status = st
 
@@ -179,7 +179,11 @@ class ProbeTests(unittest.TestCase):
         class PW:
             def __init__(self):
                 self.chromium = mock.Mock()
-                async def launch(**k): return Browser()
+                async def launch(**k):
+                    if hang_launch:
+                        import asyncio
+                        await asyncio.sleep(30)
+                    return Browser()
                 self.chromium.launch = launch
             async def __aenter__(self): log.append("driver.start"); return self
             async def __aexit__(self, *e): log.append("driver.stop"); return False
@@ -197,9 +201,40 @@ class ProbeTests(unittest.TestCase):
     def test_probe_error_still_releases_browser(self):
         log = []
         with mock.patch.object(app, "async_playwright", self._fake(log, fail_goto=True)):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(bc.BrowserProbeError) as err:
                 app.browser_probe(SITE)
         self.assertEqual(log[-3:], ["context.close", "browser.close", "driver.stop"])
+        self.assertEqual(err.exception.failed[0], "goto")
+        self.assertEqual(err.exception.cause_name, "RuntimeError")
+        self.assertIn("goto=", err.exception.steps)
+        self.assertIn("launch=", err.exception.steps)
+
+    def test_probe_logs_steps_with_chromium_launch_time(self):
+        log = []
+        with mock.patch.object(app, "async_playwright", self._fake(log)), \
+                mock.patch("builtins.print") as out:
+            result = app.browser_probe(SITE)
+        for step in ("lock=", "driver=", "launch=", "context=", "page=", "goto=",
+                     "networkidle=", "content=", "close=", "total="):
+            self.assertIn(step, result["steps"])
+        lines = [c.args[0] for c in out.call_args_list if c.args]
+        self.assertTrue(any(l.startswith(f"[BROWSER STEPS] {SITE} ") and "http=200" in l
+                            for l in lines))
+
+    def test_total_timeout_names_hanging_step(self):
+        log = []
+        with mock.patch.object(app, "async_playwright", self._fake(log, hang_launch=True)), \
+                mock.patch.object(app, "BROWSER_CHECK_TIMEOUT", 0.3):
+            with self.assertRaises(bc.BrowserProbeError) as err:
+                app.browser_probe(SITE)
+        name, secs, outcome = err.exception.failed
+        self.assertEqual((name, outcome), ("launch", bc.ABORTED))
+        self.assertGreaterEqual(secs, 0.2)
+        self.assertEqual(log[-1], "driver.stop")  # Playwright остановлен и при таймауте
+        reason = bc.error_reason(err.exception)
+        self.assertIn("общий лимит", reason)
+        self.assertIn("запуск Chromium", reason)
+        self.assertFalse(app._screenshot_lock.locked())
 
     def test_probe_uses_screenshot_lock_without_waiting(self):
         log = []
@@ -218,6 +253,66 @@ class ProbeTests(unittest.TestCase):
         row = checker.apply([waf_row()], {}, set(), None)[0]
         self.assertEqual(row[1], 702)
         self.assertEqual(checker.cache, {})
+
+
+class StepTimerTests(unittest.TestCase):
+    def _clock(self, values):
+        it = iter(values)
+        return lambda: next(it)
+
+    def test_summary_and_failed_step(self):
+        t = bc.StepTimer(clock=self._clock([0, 0, 1.5, 1.5, 21.5, 22]))
+        with t.step("launch"):
+            pass
+        with self.assertRaises(ValueError):
+            with t.step("goto"):
+                raise ValueError("x")
+        self.assertEqual(t.failed(), ("goto", 20.0, "ValueError"))
+        self.assertEqual(t.seconds("launch"), 1.5)
+        self.assertEqual(t.summary(), "launch=1.5s goto=20.0s(ValueError) total=22.0s")
+
+    def test_optional_step_error_is_not_failure(self):
+        t = bc.StepTimer(clock=self._clock([0, 0, 8, 9]))
+        try:
+            with t.step("networkidle", optional=True):
+                raise TimeoutError()
+        except TimeoutError:
+            pass
+        self.assertIsNone(t.failed())
+        self.assertIn("networkidle=8.0s(TimeoutError)", t.summary())
+
+    def test_unfinished_step_reported_as_aborted(self):
+        t = bc.StepTimer(clock=self._clock([0, 1, 46, 46]))
+        t.begin("driver")
+        self.assertEqual(t.failed(), ("driver", 45.0, bc.ABORTED))
+
+    def test_reason_names_step(self):
+        t = bc.StepTimer(clock=self._clock([0, 0, 20, 21, 21]))
+        try:
+            with t.step("goto"):
+                raise TimeoutError()
+        except TimeoutError as exc:
+            err = bc.BrowserProbeError(exc, t)
+        self.assertEqual(bc.error_reason(err),
+                         "Ошибка браузерной проверки (TimeoutError на шаге «открытие страницы», 20.0 с)")
+        self.assertEqual(bc.error_reason(RuntimeError()), "Ошибка браузерной проверки (RuntimeError)")
+
+    def test_checker_keeps_steps_in_details_and_log(self):
+        t = bc.StepTimer(clock=self._clock([0, 0, 20, 21, 21]))
+        try:
+            with t.step("goto"):
+                raise TimeoutError()
+        except TimeoutError as exc:
+            err = bc.BrowserProbeError(exc, t)
+
+        def runner(site, verify):
+            raise err
+        with mock.patch("builtins.print") as out:
+            row = bc.BrowserChecker(runner).apply([waf_row()], {}, set(), None)[0]
+        self.assertEqual(row[1], 702)
+        self.assertIn("открытие страницы", row[4]["browser"]["reason"])
+        self.assertIn("goto=20.0s(TimeoutError)", row[4]["browser"]["steps"])
+        self.assertIn("steps=goto=20.0s", out.call_args_list[-1].args[0])
 
 
 if __name__ == "__main__":

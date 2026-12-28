@@ -39,7 +39,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.28-monitor.34"
+APP_VERSION = "2026.12.28-monitor.35"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -430,13 +430,18 @@ def _take_screenshot_sync(site):
     import asyncio as _asyncio
     path = f"debug_{site.replace('/', '_')}_{int(time.time())}.jpg"
 
+    timer = browser_checks.StepTimer()
+
     async def _shoot():
+        timer.begin("driver")
         async with async_playwright() as p:  # __aexit__ останавливает driver Playwright
-            browser = await p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
-                      "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
-            )
+            timer.end()
+            with timer.step("launch"):
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
+                          "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
+                )
             try:
                 context = await browser.new_context(
                     viewport={'width': 1280, 'height': 720},
@@ -445,13 +450,15 @@ def _take_screenshot_sync(site):
                 try:
                     page = await context.new_page()
                     try:
-                        await page.goto(f"https://{site}", timeout=20000, wait_until="domcontentloaded")
+                        with timer.step("goto"):
+                            await page.goto(f"https://{site}", timeout=20000, wait_until="domcontentloaded")
                     except Exception as e:
                         print(f"[SCREEN WARN] {site} goto timeout/error: {e}")
                     await _asyncio.sleep(3)
                     await page.screenshot(path=path, type="jpeg", quality=80)
                     if os.path.exists(path) and os.path.getsize(path) > 1000:
                         print(f"[SCREEN OK] Screenshot saved: {path} ({os.path.getsize(path)} bytes)")
+                        print(f"[SCREEN STEPS] {site} {timer.summary()}", flush=True)
                         return path
                     print(f"[SCREEN ERR] {site} screenshot too small or missing")
                     return None
@@ -468,6 +475,7 @@ def _take_screenshot_sync(site):
             return _asyncio.run(_shoot_bounded())
         except Exception as e:
             print(f"[SCREEN ERR] {site}: {type(e).__name__}: {e}")
+            print(f"[SCREEN STEPS] {site} {timer.summary()}", flush=True)
             if os.path.exists(path):
                 try:
                     os.remove(path)
@@ -486,22 +494,30 @@ BROWSER_CHECK_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, 
 def _browser_probe_sync(site, verify_ssl=True):
     """Открывает сайт в Chromium, как пользователь: HTTP-код последней загрузки страницы и
     её HTML (только для разбора, не сохраняется). Тот же замок, что у скриншотов: не больше
-    одного Chromium одновременно; браузер и driver Playwright закрываются всегда."""
+    одного Chromium одновременно; браузер и driver Playwright закрываются всегда.
+    Каждый шаг (ожидание замка, запуск Playwright и Chromium, открытие страницы, закрытие)
+    пишется в журнал строкой [BROWSER STEPS] с длительностью и исходом (monitor.35)."""
     import asyncio as _asyncio
+    timer = browser_checks.StepTimer()
 
     async def _probe():
+        timer.begin("driver")
         async with async_playwright() as p:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
-                      "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
-            )
+            timer.end()
+            with timer.step("launch"):
+                browser = await p.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
+                          "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
+                )
             try:
-                context = await browser.new_context(
-                    viewport={'width': 1280, 'height': 720}, user_agent=BROWSER_CHECK_UA,
-                    locale="ru-RU", ignore_https_errors=not verify_ssl)
+                with timer.step("context"):
+                    context = await browser.new_context(
+                        viewport={'width': 1280, 'height': 720}, user_agent=BROWSER_CHECK_UA,
+                        locale="ru-RU", ignore_https_errors=not verify_ssl)
                 try:
-                    page = await context.new_page()
+                    with timer.step("page"):
+                        page = await context.new_page()
                     last = {}
 
                     def _on_response(resp):
@@ -512,30 +528,46 @@ def _browser_probe_sync(site, verify_ssl=True):
                             pass
                     page.on("response", _on_response)
                     started = time.perf_counter()
-                    resp = await page.goto(f"https://{site}", timeout=20000,
-                                           wait_until="domcontentloaded")
+                    with timer.step("goto"):
+                        resp = await page.goto(f"https://{site}", timeout=20000,
+                                               wait_until="domcontentloaded")
                     elapsed = time.perf_counter() - started
                     if resp is not None:
                         last.setdefault("http", resp.status)
                     try:
                         # Страница защиты может перезагрузить себя скриптом проверки браузера.
-                        await page.wait_for_load_state("networkidle", timeout=8000)
+                        with timer.step("networkidle", optional=True):
+                            await page.wait_for_load_state("networkidle", timeout=8000)
                     except Exception:
                         pass
-                    body = await page.content()
+                    with timer.step("content"):
+                        body = await page.content()
                     return {"http": last.get("http"), "body": body, "elapsed": elapsed}
                 finally:
-                    await context.close()
+                    with timer.step("close_context"):
+                        await context.close()
             finally:
-                await browser.close()
+                with timer.step("close"):
+                    await browser.close()
 
     # Браузер занят скриншотом — не ждём, чтобы не задерживать HTTP-цикл; повтор в следующем цикле.
+    timer.begin("lock")
     if not _screenshot_lock.acquire(timeout=BROWSER_LOCK_WAIT):
+        timer.end("busy")
+        print(f"[BROWSER STEPS] {site} {timer.summary()}", flush=True)
         raise RuntimeError(browser_checks.BUSY)
+    timer.end()
     try:
-        return _asyncio.run(_asyncio.wait_for(_probe(), timeout=BROWSER_CHECK_TIMEOUT))
+        result = _asyncio.run(_asyncio.wait_for(_probe(), timeout=BROWSER_CHECK_TIMEOUT))
+    except Exception as exc:
+        err = browser_checks.BrowserProbeError(exc, timer)
+        print(f"[BROWSER STEPS] {site} {err.steps} error={err.cause_name}", flush=True)
+        raise err from exc
     finally:
         _screenshot_lock.release()
+    result["steps"] = timer.summary()
+    print(f"[BROWSER STEPS] {site} {result['steps']} http={result.get('http')}", flush=True)
+    return result
 
 
 def browser_probe(site, verify_ssl=True):
