@@ -47,27 +47,109 @@ def network_failure(status, reason):
 
 
 FORBIDDEN = 403
+SERVICE_UNAVAILABLE = 503
+# Коды, которыми защита сайта (WAF/anti-bot/anti-DDoS) обычно отвечает адресам облачных
+# дата-центров. Только вместе с признаками защиты в заголовках или теле это «режет WAF»,
+# а не «сайт упал» (monitor.36).
+WAF_STATUSES = frozenset({FORBIDDEN, SERVICE_UNAVAILABLE})
+# Ответ защиты при прямой проверке: тот же «Не подтверждено» (702) для инцидентов и
+# uptime, но отдельный статус на дашборде и в журнале — «Фильтр WAF».
+WAF_BLOCK = "waf_block"
+WAF_REASON = "ответ защиты сайта (WAF)"
+WAF_LABEL = "Фильтр WAF"
+WAF_PUBLIC = "Защита сайта (WAF) не пропускает трафик монитора; это не простой сайта"
 _PROTECTION_MARKERS = re.compile(
     r"transaction id\s*:|request id\s*:|support id|incident id|event id\s*:|reference\s*#"
     r"|attention required|cloudflare|ddos-guard|qrator|incapsula|imperva|akamai"
     r"|request (was )?blocked|access denied by|web application firewall|\bwaf\b"
     r"|запрос заблокирован|доступ заблокирован")
 _PROTECTION_MAX_BODY = 4096
+# Однозначные признаки страниц защиты: допускаются и в длинных страницах (проверка браузера,
+# капча) — обычная страница ошибки приложения их не содержит.
+_STRONG_MARKERS = re.compile(
+    r"cf-chl|cf_chl|just a moment\.\.\.|checking your browser|ddos-guard|qrator"
+    r"|stormwall|variti|servicepipe|_incapsula_resource|incapsula incident id"
+    r"|sucuri website firewall|request unsuccessful\. incapsula")
+_STRONG_MAX_BODY = 65536
+# Заголовки, которые ставит именно защита (а не проксируемый сайт).
+_WAF_HEADERS = ("cf-mitigated", "x-sucuri-block", "x-amzn-waf-action", "x-iinfo")
+# Для 503 упоминание CDN (Cloudflare, Akamai) не годится: так выглядит и настоящий простой
+# сайта за CDN. Нужен номер события защиты или явный текст блокировки.
+_BLOCK_503_MARKERS = re.compile(
+    r"transaction id\s*:|support id|incident id|event id\s*:|request (was )?blocked"
+    r"|access denied by|web application firewall|\bwaf\b|запрос заблокирован|доступ заблокирован")
+_WAF_SERVERS = re.compile(r"ddos-guard|qrator|stormwall|variti|servicepipe|sucuri|incapsula|imperva")
 
 
 def fallback_eligible(status, reason):
-    """Globalping запускается при сетевой недоступности и при HTTP 403 из сети монитора.
-    403 часто отдаёт защита сайта (WAF/anti-bot) адресам дата-центров, а не сам сайт."""
-    return network_failure(status, reason) or status == FORBIDDEN
+    """Внешние проверки запускаются при сетевой недоступности, при HTTP 403/503 из сети
+    монитора и при ответе защиты сайта: защита часто режет адреса дата-центров."""
+    return network_failure(status, reason) or status in WAF_STATUSES or direct_waf(status, reason)
 
 
 def protection_block(body):
-    """Короткий ответ 403 с признаками защиты сайта (WAF/anti-bot): номер события,
-    имя сервиса защиты. Обычная страница 403 приложения сюда не попадает."""
+    """Ответ с признаками защиты сайта (WAF/anti-bot): номер события, имя сервиса защиты,
+    страница проверки браузера. Обычная страница ошибки приложения сюда не попадает."""
     if not isinstance(body, str):
         return False
     text = body.strip().lower()
-    return 0 < len(text) <= _PROTECTION_MAX_BODY and bool(_PROTECTION_MARKERS.search(text))
+    if 0 < len(text) <= _PROTECTION_MAX_BODY and _PROTECTION_MARKERS.search(text):
+        return True
+    return 0 < len(text) <= _STRONG_MAX_BODY and bool(_STRONG_MARKERS.search(text))
+
+
+def waf_headers(headers):
+    """Заголовки ответа, которые выставляет защита сайта."""
+    try:
+        items = {str(k).lower(): str(v).lower() for k, v in dict(headers or {}).items()}
+    except (TypeError, ValueError):
+        return False
+    if any(name in items for name in _WAF_HEADERS):
+        return True
+    if (items.get("x-cdn") or "").startswith(("incapsula", "imperva")):
+        return True
+    return bool(_WAF_SERVERS.search(items.get("server", "")))
+
+
+def waf_block(status, headers=None, body=None):
+    """HTTP 403/503 от защиты сайта, а не от самого сайта."""
+    if status == FORBIDDEN:
+        return waf_headers(headers) or protection_block(body)
+    if status != SERVICE_UNAVAILABLE:
+        return False
+    if waf_headers(headers):
+        return True
+    text = body.strip().lower() if isinstance(body, str) else ""
+    if not text or len(text) > _STRONG_MAX_BODY:
+        return False
+    return bool(_STRONG_MARKERS.search(text)) or (
+        len(text) <= _PROTECTION_MAX_BODY and bool(_BLOCK_503_MARKERS.search(text)))
+
+
+def waf_reason(status):
+    return f"HTTP {status}: {WAF_REASON}, доступность не подтверждена"
+
+
+def direct_waf(status, reason):
+    """Прямая проверка монитора получила ответ защиты сайта (см. app.check_single_site)."""
+    return status == UNKNOWN and isinstance(reason, str) and WAF_REASON in reason
+
+
+def is_waf_row(row):
+    """Итог проверки — «Фильтр WAF»: не подтверждено из-за защиты сайта."""
+    if len(row) < 2 or row[1] != UNKNOWN:
+        return False
+    details = row[4] if len(row) > 4 and isinstance(row[4], dict) else {}
+    return is_waf_value(UNKNOWN, details, row[3] if len(row) > 3 else None)
+
+
+def is_waf_value(status, details, error=None):
+    if status != UNKNOWN:
+        return False
+    details = details if isinstance(details, dict) else {}
+    if details.get("waf") or (details.get("external") or {}).get("waf"):
+        return True
+    return isinstance(error, str) and WAF_REASON in error
 
 
 def public_site(site):
@@ -242,11 +324,11 @@ def parse_measurement(data, host, path, verify_ssl, pattern):
                 row["reason"] = "Ожидается проверка страницы перенаправления"
             else:
                 row["reason"] = "Нельзя безопасно проверить перенаправление"
-        elif http == FORBIDDEN and protection_block(result.get("rawBody")):
+        elif waf_block(http, result.get("headers"), result.get("rawBody")):
             # Защита сайта отвечает и внешним точкам: доступность не подтверждена,
             # но это не простой сайта.
             row.update(status=UNKNOWN, waf=True,
-                       reason="HTTP 403: ответ защиты сайта, доступность не подтверждена")
+                       reason=f"HTTP {http}: ответ защиты сайта, доступность не подтверждена")
         elif http not in (200, 401):
             row.update(status=http, reason=f"HTTP {http}")
         elif http == 401:
@@ -415,11 +497,20 @@ class ExternalChecker:
                 external = await self.get(
                     session, site, ssl_map.get(site, True), pattern if site in cm_sites else None)
             details = dict(source="globalping", direct=direct, external=external)
+            # Защиту сайта видел монитор или внешние точки: 403/503 внешних точек без
+            # признаков защиты в этом случае тоже не доказывает простой (monitor.36).
+            waf = bool(direct_waf(status, reason) or external.get("waf"))
+            if waf:
+                details["waf"] = True
+            final = external["status"]
+            if waf and external["verdict"] != "available" and (
+                    external["verdict"] == "unknown" or final in WAF_STATUSES):
+                final = UNKNOWN
             label = {"available": "Доступен из внешней точки",
                      "error": "Ошибка внешней проверки",
                      "unknown": "Доступность не подтверждена"}[external["verdict"]]
-            if external.get("waf"):
-                label = "Ответ защиты сайта (WAF), доступность не подтверждена"
+            if waf and final == UNKNOWN:
+                label = f"{WAF_LABEL}: {WAF_REASON}, доступность не подтверждена"
             specifics = sorted({p["reason"] for p in external["probes"]
                                 if p["status"] != UNKNOWN or p.get("waf")})
             note = (f"{label}. Amvera: {reason}. Globalping: "
@@ -429,12 +520,13 @@ class ExternalChecker:
             if not ssl_map.get(site, True):
                 note += ". TLS-проверка отключена в настройках сайта"
             print(f"[GLOBALPING] {site} verdict={external['verdict']} "
-                  f"waf={bool(external.get('waf'))} "
+                  f"waf={waf} "
                   f"status={external['status']} cached={external['cached']} "
                   f"target={site} "
                   f"measurements={','.join(external['measurements'])} "
                   f"api_error={external.get('api_error', '-')}", flush=True)
-            return (site, external["status"], external["response_time"], note, details)
+            return (site, final, external["response_time"] if final != UNKNOWN else 0,
+                    note, details)
 
         return await asyncio.gather(*(one(row) for row in results))
 

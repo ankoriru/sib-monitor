@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 
 STATUSES = {"Online", "Offline", "TLS Error", "Content Mismatch", "Не подтверждено",
-            "⏳ Ожидает проверки"}
+            "Фильтр WAF", "⏳ Ожидает проверки"}
 
 
 def fetch(url, auth=None, timeout=60):

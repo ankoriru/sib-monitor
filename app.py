@@ -25,8 +25,10 @@ import release_digest
 import email_alerts
 import db_maintenance
 from external_checks import checker as external_checker, UNKNOWN as CHECK_UNKNOWN
-import browser_checks
+import checkhost_checks
 import external_checks
+import step_timer
+import waf_mode
 from psycopg2.extras import DictCursor, execute_values
 from playwright.async_api import async_playwright
 from fastapi import FastAPI, Request, Response, Depends, HTTPException, Cookie
@@ -39,7 +41,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.28-monitor.35"
+APP_VERSION = "2026.12.28-monitor.36"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -430,7 +432,7 @@ def _take_screenshot_sync(site):
     import asyncio as _asyncio
     path = f"debug_{site.replace('/', '_')}_{int(time.time())}.jpg"
 
-    timer = browser_checks.StepTimer()
+    timer = step_timer.StepTimer()
 
     async def _shoot():
         timer.begin("driver")
@@ -482,102 +484,6 @@ def _take_screenshot_sync(site):
                 except OSError:
                     pass
             return None
-
-
-BROWSER_LOCK_WAIT = 5  # секунд ожидания, если Chromium занят скриншотом
-BROWSER_CHECK_TIMEOUT = 45  # секунд на всю браузерную проверку, включая запуск и закрытие
-# Обычный User-Agent Chromium из образа Playwright 1.42 без признака «HeadlessChrome».
-BROWSER_CHECK_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/123.0.0.0 Safari/537.36")
-
-
-def _browser_probe_sync(site, verify_ssl=True):
-    """Открывает сайт в Chromium, как пользователь: HTTP-код последней загрузки страницы и
-    её HTML (только для разбора, не сохраняется). Тот же замок, что у скриншотов: не больше
-    одного Chromium одновременно; браузер и driver Playwright закрываются всегда.
-    Каждый шаг (ожидание замка, запуск Playwright и Chromium, открытие страницы, закрытие)
-    пишется в журнал строкой [BROWSER STEPS] с длительностью и исходом (monitor.35)."""
-    import asyncio as _asyncio
-    timer = browser_checks.StepTimer()
-
-    async def _probe():
-        timer.begin("driver")
-        async with async_playwright() as p:
-            timer.end()
-            with timer.step("launch"):
-                browser = await p.chromium.launch(
-                    headless=True,
-                    args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
-                          "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
-                )
-            try:
-                with timer.step("context"):
-                    context = await browser.new_context(
-                        viewport={'width': 1280, 'height': 720}, user_agent=BROWSER_CHECK_UA,
-                        locale="ru-RU", ignore_https_errors=not verify_ssl)
-                try:
-                    with timer.step("page"):
-                        page = await context.new_page()
-                    last = {}
-
-                    def _on_response(resp):
-                        try:
-                            if resp.request.is_navigation_request() and resp.frame == page.main_frame:
-                                last["http"] = resp.status
-                        except Exception:
-                            pass
-                    page.on("response", _on_response)
-                    started = time.perf_counter()
-                    with timer.step("goto"):
-                        resp = await page.goto(f"https://{site}", timeout=20000,
-                                               wait_until="domcontentloaded")
-                    elapsed = time.perf_counter() - started
-                    if resp is not None:
-                        last.setdefault("http", resp.status)
-                    try:
-                        # Страница защиты может перезагрузить себя скриптом проверки браузера.
-                        with timer.step("networkidle", optional=True):
-                            await page.wait_for_load_state("networkidle", timeout=8000)
-                    except Exception:
-                        pass
-                    with timer.step("content"):
-                        body = await page.content()
-                    return {"http": last.get("http"), "body": body, "elapsed": elapsed}
-                finally:
-                    with timer.step("close_context"):
-                        await context.close()
-            finally:
-                with timer.step("close"):
-                    await browser.close()
-
-    # Браузер занят скриншотом — не ждём, чтобы не задерживать HTTP-цикл; повтор в следующем цикле.
-    timer.begin("lock")
-    if not _screenshot_lock.acquire(timeout=BROWSER_LOCK_WAIT):
-        timer.end("busy")
-        print(f"[BROWSER STEPS] {site} {timer.summary()}", flush=True)
-        raise RuntimeError(browser_checks.BUSY)
-    timer.end()
-    try:
-        result = _asyncio.run(_asyncio.wait_for(_probe(), timeout=BROWSER_CHECK_TIMEOUT))
-    except Exception as exc:
-        err = browser_checks.BrowserProbeError(exc, timer)
-        print(f"[BROWSER STEPS] {site} {err.steps} error={err.cause_name}", flush=True)
-        raise err from exc
-    finally:
-        _screenshot_lock.release()
-    result["steps"] = timer.summary()
-    print(f"[BROWSER STEPS] {site} {result['steps']} http={result.get('http')}", flush=True)
-    return result
-
-
-def browser_probe(site, verify_ssl=True):
-    """Запуск в отдельном потоке: в потоке воркера есть свой event loop."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(_browser_probe_sync, site, verify_ssl).result(
-            timeout=BROWSER_CHECK_TIMEOUT + 15)
-
-
-browser_checker = browser_checks.BrowserChecker(browser_probe)
 
 
 def take_screenshot_fast(site, retries=2):
@@ -1780,7 +1686,11 @@ def _public_check_error(value):
     status = value.get("status")
     if status == 200:
         return None
-    if (value.get("check_details") or {}).get("source") != "globalping":
+    details = value.get("check_details") or {}
+    if status == CHECK_UNKNOWN and (details.get("waf") or external_checks.is_waf_value(
+            status, details, value.get("check_error"))):
+        return external_checks.WAF_PUBLIC
+    if details.get("source") != "globalping":
         return value.get("check_error")
     if status == CHECK_UNKNOWN:
         if ((value.get("check_details") or {}).get("external") or {}).get("waf"):
@@ -1801,7 +1711,9 @@ async def check_single_site(session, site, semaphore, verify_ssl=True,
     SSL+WHOIS обновляются отдельным циклом.
     verify_ssl=True → обычная проверка SSL; verify_ssl=False → SSL не проверяется."""
     check_url = f"https://{site}"
-    timeout_seconds = _effective_http_timeout(timeout_seconds)
+    # Увеличенный таймаут режима WAF (monitor.36) выходит за предел админки (60 с).
+    if not (type(timeout_seconds) is int and 1 <= timeout_seconds <= waf_mode.MAX_TIMEOUT):
+        timeout_seconds = _effective_http_timeout(timeout_seconds)
     curr_status, resp_time, check_error = 0, 0.0, None
 
     connector = None
@@ -1821,6 +1733,15 @@ async def check_single_site(session, site, semaphore, verify_ssl=True,
                 async with actual_session.get(check_url, timeout=aiohttp.ClientTimeout(total=total),
                                               allow_redirects=True, ssl=ssl_arg) as resp:
                     curr_status = resp.status
+                    # 403/503 со страницей или заголовками защиты сайта — не простой (monitor.36).
+                    if curr_status in external_checks.WAF_STATUSES:
+                        try:
+                            raw = await resp.content.read(65537)
+                            body = raw.decode("utf-8", "replace")
+                        except Exception:
+                            body = ""
+                        if external_checks.waf_block(curr_status, resp.headers, body):
+                            return CHECK_UNKNOWN, external_checks.waf_reason(curr_status)
                     # Сначала преобразуем специальные статусы
                     if curr_status in (307, 308):
                         # 307/308 = редирект, сервер работает — считаем OK
@@ -2956,16 +2877,21 @@ def check_worker():
                 print(f"[WORKER] Sites: {SITES[:5]}... (total {len(SITES)})")
 
             # Быстрые HTTP-проверки обычных сайтов
-            results = loop.run_until_complete(check_all_sites(SITES, ssl_verify_map, timeout_map))
+            # Пока защита сайта режет трафик монитора, прямой запрос ждёт дольше (monitor.36).
+            results = loop.run_until_complete(check_all_sites(
+                SITES, ssl_verify_map,
+                waf_mode.mode.timeouts(timeout_map, DEFAULT_HTTP_TIMEOUT)))
+            direct_results = results
             async def with_external_fallback():
                 async with aiohttp.ClientSession() as external_session:
-                    return await external_checker.apply(
+                    rows = await external_checker.apply(
                         external_session, results, ssl_verify_map,
                         _cm_sites_set, _content_match_regex)
+                    # Третий источник: check-host.net, если доступность всё ещё не подтверждена.
+                    return await checkhost_checks.checker.apply(
+                        external_session, rows, _cm_sites_set)
             results = loop.run_until_complete(with_external_fallback())
-            # Защита сайта ответила 403 и монитору, и внешним точкам — проверка браузером.
-            results = browser_checker.apply(results, ssl_verify_map,
-                                            _cm_sites_set, _content_match_regex)
+            waf_mode.mode.observe(direct_results, results, timeout_map, DEFAULT_HTTP_TIMEOUT)
             http_time = round(time.time() - t_start, 1)
             print(f"[WORKER] HTTP checks done: {len(results)} sites in {http_time}s")
 
@@ -5838,7 +5764,10 @@ def _build_body(data: dict) -> str:
         line = f"❌ {escape(s)} ({desc}){inc_lookup.pop(s, '')}"
         all_warn_list.append(line)
     for s in unknown_sites:
-        all_warn_list.append(f"Не подтверждено: {escape(s)} "
+        prefix_label = (external_checks.WAF_LABEL if external_checks.is_waf_value(
+            latest[s]['status'], latest[s].get('check_details'), latest[s].get('check_error'))
+            else "Не подтверждено")
+        all_warn_list.append(f"{prefix_label}: {escape(s)} "
                              f"({escape(_public_check_error(latest[s]) or 'Нет данных')})")
     # Добавляем оставшиеся инциденты (не связанные с offline)
     for r in active_incidents:
@@ -5998,6 +5927,11 @@ def _build_body(data: dict) -> str:
         elif v['status'] == 200:
             status_label = 'Online'
             status_class = 'txt-ok'
+        elif v['status'] == CHECK_UNKNOWN and external_checks.is_waf_value(
+                v['status'], v.get('check_details'), v.get('check_error')):
+            # Защита сайта режет трафик монитора: не простой, отдельная метка (monitor.36).
+            status_label = external_checks.WAF_LABEL
+            status_class = 'txt-warn'
         elif v['status'] == CHECK_UNKNOWN:
             status_label = 'Не подтверждено'
             status_class = 'txt-warn'

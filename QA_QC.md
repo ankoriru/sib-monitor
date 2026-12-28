@@ -1,6 +1,6 @@
 # QA и QC релизов sib-monitor
 
-Текущая версия: 2026.12.28-monitor.35.
+Текущая версия: 2026.12.28-monitor.36.
 
 Каждый релиз проходит два шага: QA до отправки в `main` и QC после выкладки в Amvera.
 Если любой из шагов даёт FAIL, релиз не считается готовым. Ошибку надо исправить или
@@ -28,9 +28,11 @@
 |---|---|---|---|
 | FR-HTTP-1 | Сайт Online при HTTP 200 и 401. Таймаут (по умолчанию и у всех сайтов 30 с) и HTTP-ошибка — Offline, с причиной | test_http_timeouts, test_check_diagnostics | список «не Online» с причинами |
 | FR-HTTP-2 | Globalping подключается при сетевой недоступности (таймаут, DNS, отказ соединения) и при HTTP 403. Прочие ошибки HTTP, TLS и Content Match им не подменяются | test_ssl_fallback_policy.HttpFallbackPolicyTests, test_external_checks | — |
-| FR-HTTP-5 | HTTP 403 с признаками защиты сайта (WAF) и у внешних точек — проверка в браузере Chromium; без подтверждения браузером — «Не подтверждено», без инцидента и оповещений; внешний или браузерный 200/401 — Online; обычный 403 — Offline | test_external_checks.Forbidden403FallbackTests, test_browser_checks | список «не Online» с причинами; в журнале строки `[BROWSER]` |
-| NFR-BROWSER-1 | Браузерная проверка: один Chromium одновременно (общий замок со скриншотами), не дольше 45 с, не чаще раза в 10 мин на сайт, один запуск за цикл, браузер закрывается всегда | test_browser_checks | `browser_procs` в `[CHECK SUMMARY]` не растёт |
-| NFR-BROWSER-2 | Журнал шагов браузерной проверки и скриншота: строки `[BROWSER STEPS]` и `[SCREEN STEPS]` с длительностью каждого шага (`lock`, `driver`, `launch` — запуск Chromium, `context`, `page`, `goto`, `networkidle`, `content`, `close_context`, `close`, `total`) и исходом; при ошибке или истечении общего лимита в причине назван шаг | test_browser_checks.StepTimerTests, ProbeTests | в журнале есть `[BROWSER STEPS]` / `[SCREEN STEPS]`, `launch=` указан |
+| FR-HTTP-5 | HTTP 403 с признаками защиты сайта (WAF) и у внешних точек — «Фильтр WAF» (702), без инцидента и оповещений; внешний 200/401 — Online; обычный 403 — Offline | test_external_checks.Forbidden403FallbackTests | список «не Online» с причинами; в журнале строки `[GLOBALPING] ... waf=True` |
+| FR-HTTP-6 | HTTP 503 со страницей или заголовками защиты — «Фильтр WAF» (702), не DOWN; 503 без признаков защиты (в т. ч. страница CDN без номера события) — Offline; на дашборде метка «Фильтр WAF» | test_waf_block.WafDetectionTests, DirectCheckTests, FallbackTests, PresentationTests | статус сайта из допустимого набора, «Фильтр WAF» без открытого инцидента |
+| NFR-WAF-TIMEOUT | Пока у сайта «Фильтр WAF», таймаут прямой проверки ×WAF_TIMEOUT_FACTOR (3, не больше 180 с); обычный прямой ответ возвращает таймаут из админки; WAF_TIMEOUT_FACTOR=1 отключает | test_waf_block.WafModeTests | в журнале `[WAF MODE] ... on/off` |
+| FR-CHECKHOST | Третий источник check-host.net только для «Не подтверждено»/«Фильтр WAF»: 401/редирект/2xx без Content Match — Online; иначе статус не меняется, DOWN не создаётся; не чаще раза в 10 мин на сайт, ≤40/ч, ≤3 за цикл, ≥3 с между запросами, пауза 5 мин после limit_exceeded | test_waf_block.CheckHostInterpretTests, CheckHostApplyTests | в журнале `[CHECKHOST] ... verdict=` |
+| NFR-SCREEN-STEPS | Браузерная проверка доступности удалена; Chromium только для скриншотов, шаги — строка `[SCREEN STEPS]` | test_waf_block.StepTimerTests, BrowserCheckRemovedTests | `browser_procs` в `[CHECK SUMMARY]` не растёт |
 | FR-HTTP-3 | Задержка начинается при ответе дольше 15 с и сообщается в Telegram, только если вторая, третья, четвёртая и пятая проверки подряд — каждая дольше 10 с; восстановление — при ответе не дольше 10 с; в сообщении о восстановлении скорости — длительность от начала задержки | test_latency_threshold | — |
 | FR-HTTP-4 | Задержка сохраняется в истории (latency_events) и видна на панели, пока идёт; переход в простой закрывает её без сообщения «СКОРОСТЬ ВОССТАНОВЛЕНА» | test_latency_threshold | вкладка «Инциденты» → «Задержки (30 дней)» |
 | FR-INC-1 | Время простоя в сообщении о восстановлении считается по инциденту, минимум 1 мин | test_downtime_duration | — |
