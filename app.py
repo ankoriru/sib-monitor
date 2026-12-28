@@ -25,6 +25,7 @@ import release_digest
 import email_alerts
 import db_maintenance
 from external_checks import checker as external_checker, UNKNOWN as CHECK_UNKNOWN
+import browser_checks
 import external_checks
 from psycopg2.extras import DictCursor, execute_values
 from playwright.async_api import async_playwright
@@ -473,6 +474,72 @@ def _take_screenshot_sync(site):
                 except OSError:
                     pass
             return None
+
+
+BROWSER_CHECK_TIMEOUT = 45  # секунд на всю браузерную проверку, включая запуск и закрытие
+# Обычный User-Agent Chromium из образа Playwright 1.42 без признака «HeadlessChrome».
+BROWSER_CHECK_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/123.0.0.0 Safari/537.36")
+
+
+def _browser_probe_sync(site, verify_ssl=True):
+    """Открывает сайт в Chromium, как пользователь: HTTP-код последней загрузки страницы и
+    её HTML (только для разбора, не сохраняется). Тот же замок, что у скриншотов: не больше
+    одного Chromium одновременно; браузер и driver Playwright закрываются всегда."""
+    import asyncio as _asyncio
+
+    async def _probe():
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-sandbox-usage", "--disable-gpu",
+                      "--disable-setuid-sandbox", "--no-zygote", "--disable-dev-shm-usage"]
+            )
+            try:
+                context = await browser.new_context(
+                    viewport={'width': 1280, 'height': 720}, user_agent=BROWSER_CHECK_UA,
+                    locale="ru-RU", ignore_https_errors=not verify_ssl)
+                try:
+                    page = await context.new_page()
+                    last = {}
+
+                    def _on_response(resp):
+                        try:
+                            if resp.request.is_navigation_request() and resp.frame == page.main_frame:
+                                last["http"] = resp.status
+                        except Exception:
+                            pass
+                    page.on("response", _on_response)
+                    started = time.perf_counter()
+                    resp = await page.goto(f"https://{site}", timeout=20000,
+                                           wait_until="domcontentloaded")
+                    elapsed = time.perf_counter() - started
+                    if resp is not None:
+                        last.setdefault("http", resp.status)
+                    try:
+                        # Страница защиты может перезагрузить себя скриптом проверки браузера.
+                        await page.wait_for_load_state("networkidle", timeout=8000)
+                    except Exception:
+                        pass
+                    body = await page.content()
+                    return {"http": last.get("http"), "body": body, "elapsed": elapsed}
+                finally:
+                    await context.close()
+            finally:
+                await browser.close()
+
+    with _screenshot_lock:
+        return _asyncio.run(_asyncio.wait_for(_probe(), timeout=BROWSER_CHECK_TIMEOUT))
+
+
+def browser_probe(site, verify_ssl=True):
+    """Запуск в отдельном потоке: в потоке воркера есть свой event loop."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(_browser_probe_sync, site, verify_ssl).result(
+            timeout=BROWSER_CHECK_TIMEOUT + 15)
+
+
+browser_checker = browser_checks.BrowserChecker(browser_probe)
 
 
 def take_screenshot_fast(site, retries=2):
@@ -2858,6 +2925,9 @@ def check_worker():
                         external_session, results, ssl_verify_map,
                         _cm_sites_set, _content_match_regex)
             results = loop.run_until_complete(with_external_fallback())
+            # Защита сайта ответила 403 и монитору, и внешним точкам — проверка браузером.
+            results = browser_checker.apply(results, ssl_verify_map,
+                                            _cm_sites_set, _content_match_regex)
             http_time = round(time.time() - t_start, 1)
             print(f"[WORKER] HTTP checks done: {len(results)} sites in {http_time}s")
 
