@@ -62,6 +62,18 @@ for doc in GLOBALPING.md QA_QC.md; do
   fi
 done
 
+# QA-4b. Сводка релизов за день (Telegram, 23:30) собирается по всем релизам дня и не должна
+# противоречить себе: если поздний релиз меняет сделанное раньше в тот же день, у пунктов
+# одна тема <!-- тема: ... -->, последний пункт описывает итог. Сводку нужно прочитать.
+rel_day=$(sed -nE "s/^## $ver — ([0-9]{4}-[0-9]{2}-[0-9]{2})\$/\1/p" CHANGELOG.md | head -1)
+if [ -n "$rel_day" ]; then
+  n=$(grep -cE "^## \S+ — $rel_day\$" CHANGELOG.md)
+  echo "----- QA-4b сводка релизов за $rel_day (релизов: $n) — проверить на противоречия -----"
+  python3 -c "import datetime,release_digest as r; print(r.build_digest(r.load_releases(), datetime.date.fromisoformat('$rel_day')))"
+  echo "-----"
+  ok "QA-4b сводка за $rel_day собрана по $n релиз(ам)"
+fi
+
 # QA-5. Зависимости: всё, что импортируется, перечислено в requirements.txt.
 for mod in cryptography aiohttp psycopg2 playwright whois bcrypt requests; do
   pkg=$mod; [ "$mod" = psycopg2 ] && pkg=psycopg2-binary; [ "$mod" = whois ] && pkg=python-whois
