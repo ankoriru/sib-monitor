@@ -91,7 +91,7 @@ grep -q "^COPY \. \." Dockerfile || bad "QA-6 Dockerfile не копирует �
 ok "QA-6 состав образа"
 
 # QA-7. Безопасность: известные уязвимости не должны уйти незамеченными.
-if grep -nE "== *\"authenticated_(sibur|admin)\"" app.py >/dev/null; then
+if grep -nE "authenticated_(sibur|admin)" app.py >/dev/null; then
   note "QA-7 SEC-1: значения cookie сессии статичны (authenticated_sibur/authenticated_admin) — их можно подделать"
 fi
 if grep -nE "print\(.*(password|passwd|token|secret)" -i ./*.py | grep -v "\*\*\*" >/tmp/qa_sec.log; then

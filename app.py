@@ -29,6 +29,7 @@ import checkhost_checks
 import external_checks
 import step_timer
 import waf_mode
+import session_auth
 from psycopg2.extras import DictCursor, execute_values
 from playwright.async_api import async_playwright
 from fastapi import FastAPI, Request, Response, Depends, HTTPException, Cookie
@@ -41,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.28-monitor.36"
+APP_VERSION = "2026.12.29-monitor.37"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -263,6 +264,7 @@ class _SlowRequestLog:
                       flush=True)
 
 
+app.add_middleware(session_auth.SessionCookieMiddleware)
 app.add_middleware(_SlowRequestLog)
 
 
@@ -508,9 +510,19 @@ def take_screenshot_fast(site, retries=2):
 # ============================================================================
 # BCrypt AUTH (SEC-2)
 # ============================================================================
-def check_auth(request: Request, response: Response, session_auth: str = Cookie(None)):
-    """Аутентификация через BCrypt-хеш пароля из env + cookie-сессия"""
-    if session_auth == "authenticated_sibur":
+def _panel_session_ok(request, token):
+    """Подписанная сессия панели действует 30 дней с последнего визита (monitor.37)."""
+    return bool(AUTH_PASSWORD_HASH) and session_auth.check(request, "panel", AUTH_PASSWORD_HASH, token)
+
+
+def _admin_session_ok(request, token):
+    """Подписанная сессия админки действует 30 дней с последнего визита (monitor.37)."""
+    return bool(ADMIN_PASSWORD_HASH) and session_auth.check(request, "admin", ADMIN_PASSWORD_HASH, token)
+
+
+def check_auth(request: Request, response: Response, session_auth_cookie: str = Cookie(None, alias="session_auth")):
+    """Аутентификация через BCrypt-хеш пароля из env + подписанная cookie-сессия на 30 дней"""
+    if _panel_session_ok(request, session_auth_cookie):
         return True
 
     auth = request.headers.get("Authorization")
@@ -531,14 +543,7 @@ def check_auth(request: Request, response: Response, session_auth: str = Cookie(
             print(f"[AUTH] отказ: хеш пароля не загружен — {AUTH_HASH_ERROR}", flush=True)
         else:
             if bcrypt.checkpw(p.encode('utf-8'), AUTH_PASSWORD_HASH.encode('utf-8')):
-                response.set_cookie(
-                    key="session_auth",
-                    value="authenticated_sibur",
-                    max_age=2592000,
-                    httponly=True,
-                    secure=True,
-                    samesite="lax"
-                )
+                session_auth.issue(request, "panel", AUTH_PASSWORD_HASH)
                 return True
             print("[AUTH] отказ: неверный пароль", flush=True)
     except Exception as e:
@@ -556,19 +561,13 @@ def check_auth(request: Request, response: Response, session_auth: str = Cookie(
 # ============================================================================
 def admin_check_auth(request: Request, response: Response, admin_session: str = Cookie(None)):
     """Аутентификация для вкладки Управление (пароль из ADMIN_PASSWORD_HASH_B64)"""
-    if admin_session == "authenticated_admin":
+    if _admin_session_ok(request, admin_session):
         return True
     auth = request.headers.get("X-Admin-Auth")
     if auth:
         try:
             if _admin_password_ok(auth):
-                response.set_cookie(
-                    key="admin_session",
-                    value="authenticated_admin",
-                    max_age=2592000,
-                    httponly=True,
-                    samesite="lax"
-                )
+                session_auth.issue(request, "admin", ADMIN_PASSWORD_HASH)
                 return True
         except Exception:
             pass
@@ -577,23 +576,28 @@ def admin_check_auth(request: Request, response: Response, admin_session: str = 
 
 def admin_auth(request: Request, response: Response, admin_session: str = Cookie(None)):
     """Универсальная аутентификация для API админки (cookie или X-Admin-Auth header)"""
-    if admin_session == "authenticated_admin":
-        return True
-    auth = request.headers.get("X-Admin-Auth")
-    if auth:
-        try:
-            if _admin_password_ok(auth):
-                response.set_cookie(
-                    key="admin_session",
-                    value="authenticated_admin",
-                    max_age=2592000,
-                    httponly=True,
-                    samesite="lax"
-                )
-                return True
-        except Exception:
-            pass
-    raise HTTPException(status_code=401, detail="Admin authentication required")
+    return admin_check_auth(request, response, admin_session)
+
+
+def _load_session_secret():
+    """Постоянный секрет подписи сессий в app_meta: создаётся один раз, переживает рестарты."""
+    import secrets as _secrets
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY, value TEXT, updated_at TIMESTAMP DEFAULT NOW())""")
+            cur.execute("INSERT INTO app_meta (key, value) VALUES ('session_secret_v1', %s) "
+                        "ON CONFLICT (key) DO NOTHING", (_secrets.token_hex(32),))
+            cur.execute("SELECT value FROM app_meta WHERE key = 'session_secret_v1'")
+            row = cur.fetchone()
+        conn.commit()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+session_auth.set_secret_loader(_load_session_secret)
 
 
 DB_CONNECT_TIMEOUT = 10  # с: недоступная БД не должна вешать воркеры и /health
@@ -2256,13 +2260,13 @@ def _db_incident_resolve_by_id(incident_id):
                 duration_min = GREATEST(1, FLOOR(EXTRACT(EPOCH FROM (NOW() - start_time))/60)::INT),
                 resolved = TRUE
             WHERE id = %s AND resolved = FALSE
-            RETURNING site
+            RETURNING site, duration_min
         """, (incident_id,))
         row = cur.fetchone()
         conn.commit()
         cur.close()
         conn.close()
-        return row[0] if row else None
+        return (row[0], row[1]) if row else None
     except Exception as e:
         print(f"[INCIDENT RESOLVE BY ID ERR] {incident_id}: {e}")
         return None
@@ -2776,6 +2780,66 @@ def _process_self_monitoring_result(site, curr_status, resp_time, ssl_d, dom_d, 
         print(f"[SM ERR] {site}: {e}")
 
 
+# Состояние HTTP-воркера по сайтам; общее с ручным закрытием инцидента (monitor.37).
+_WORKER_STATE = {"last_status": {}, "fail_count": {}, "last_latency_map": {}, "first_fail_time": {}}
+_SITE_STATE_LOCK = threading.RLock()
+
+
+def _db_mark_site_up(site):
+    """Панель сразу показывает сайт Online после ручного закрытия; история проверок не меняется."""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE latest_status
+            SET status = 200, check_error = NULL, check_details = NULL, timestamp = NOW()
+            WHERE site = %s
+        """, (site,))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        print(f"[MANUAL UP ERR] latest_status {site}: {type(e).__name__}: {e}")
+
+
+def manual_resolve_incident(incident_id):
+    """Ручное закрытие инцидента = внеочередная проверка с результатом «сайт доступен».
+
+    Срабатывает всё, что при обычном восстановлении: закрываются инциденты сайта, уходит
+    Telegram «✅ UP» с длительностью простоя и скриншотом, письмо о восстановлении в цепочке
+    письма об инциденте, сбрасываются счётчики сбоев, панель показывает Online. Если следующая
+    плановая проверка снова не пройдёт, отсчёт сбоев начинается заново по обычным правилам
+    (порог, новый инцидент, DOWN). Возвращает имя сайта или None, если инцидент не открыт.
+    """
+    with _SITE_STATE_LOCK:
+        closed = _db_incident_resolve_by_id(incident_id)
+        if not closed:
+            return None
+        site, duration_min = closed
+        other_min = _db_incident_resolve(site)  # другие открытые инциденты сайта, если есть
+        candidates = [m for m in (duration_min, other_min) if isinstance(m, int)]
+        st = _WORKER_STATE
+        first = st["first_fail_time"].get(site)
+        duration = _downtime_minutes(max(candidates) if candidates else None, first,
+                                     st["fail_count"].get(site, 0))
+        is_self = site in SELF_MONITORING_SITES
+        print(f"[MANUAL UP] {site} incident #{incident_id} closed in admin, downtime {duration} min")
+        _latency_streak.pop(site, None)
+        if not is_self:
+            _email_observe(site, 200, None, {"source": "manual"}, st["first_fail_time"])
+        prefix = "[SELF-MONITORING] " if is_self else ""
+        ok = send_tg_msg(f"✅ {prefix}UP: {site} (Был недоступен: {duration} мин.) "
+                         f"— инцидент закрыт вручную")
+        print(f"[ALERT RESULT] {site} MANUAL UP send_tg_msg={'OK' if ok else 'FAIL'}")
+        _send_screenshot_async(site, f"📸 Скриншот при ручном закрытии инцидента: {site}")
+        st["last_status"][site] = 200
+        st["fail_count"][site] = 0
+        st["first_fail_time"].pop(site, None)
+        _db_mark_site_up(site)
+    _invalidate_dashboard_cache()
+    return site
+
+
 def check_worker():
     """Фоновый воркер: быстрые HTTP-проверки каждую минуту. SSL+WHOIS — отдельный воркер."""
     import urllib3
@@ -2786,10 +2850,13 @@ def check_worker():
     global TG_ALERTS_ENABLED, TG_SSL_REPORT_ENABLED
     global EMAIL_ALERTS_ENABLED, EMAIL_ALERT_CFG, EMAIL_SITE_CATEGORY
     _seed_email_alerter()
-    last_status = {}
-    fail_count = {}
-    last_latency_map = {}
-    first_fail_time = {}
+    # Состояние общее с ручным закрытием инцидента в админке (monitor.37).
+    last_status = _WORKER_STATE["last_status"]
+    fail_count = _WORKER_STATE["fail_count"]
+    last_latency_map = _WORKER_STATE["last_latency_map"]
+    first_fail_time = _WORKER_STATE["first_fail_time"]
+    for _d in (last_status, fail_count, last_latency_map, first_fail_time):
+        _d.clear()
     # Открытые задержки из БД: после перезапуска задержка не теряется и её длительность известна.
     restored_latency = _db_latency_open()
     if restored_latency:
@@ -2854,20 +2921,21 @@ def check_worker():
                 thresholds = {s: 5 for s in SITES}
                 print(f"[WORKER] thresholds empty, fallback to 5 for all {len(SITES)} sites")
             # Инициализируем состояние для новых сайтов
-            for site in SITES:
-                if site not in last_status:
-                    last_status[site] = 200
-                    fail_count[site] = 0
-                    last_latency_map[site] = site in restored_latency
-                    if site in restored_latency:
-                        _latency_started[site] = restored_latency.pop(site)
-            # Убираем удаленные сайты
-            for site in list(last_status.keys()):
-                if site not in SITES and site not in SELF_MONITORING_SITES:
-                    del last_status[site]
-                    del fail_count[site]
-                    _close_latency_silently(site, last_latency_map, "removed")
-                    del last_latency_map[site]
+            with _SITE_STATE_LOCK:
+                for site in SITES:
+                    if site not in last_status:
+                        last_status[site] = 200
+                        fail_count[site] = 0
+                        last_latency_map[site] = site in restored_latency
+                        if site in restored_latency:
+                            _latency_started[site] = restored_latency.pop(site)
+                # Убираем удаленные сайты
+                for site in list(last_status.keys()):
+                    if site not in SITES and site not in SELF_MONITORING_SITES:
+                        del last_status[site]
+                        del fail_count[site]
+                        _close_latency_silently(site, last_latency_map, "removed")
+                        del last_latency_map[site]
 
             # SITES loaded from DB
             print(f"[WORKER] {len(SITES)} sites loaded, {len(_categories)} categories, thresholds={len(thresholds)} sites at {datetime.datetime.now(TZ_MOSCOW).strftime('%H:%M:%S')}")
@@ -2915,15 +2983,19 @@ def check_worker():
                 site, curr_status, resp_time, check_error = result[:4]
                 check_details = result[4] if len(result) > 4 else {}
                 ssl_d, dom_d, ssl_chain_valid = _get_ssl_whois_data(site, latest_data)
-                # Site check complete
-                _process_site_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_valid,
-                                     last_status, fail_count, last_latency_map, thresholds, first_fail_time,
-                                     check_error=check_error, check_details=check_details)
+                # Site check complete; ручное закрытие инцидента не пересекается с обработкой.
+                with _SITE_STATE_LOCK:
+                    _process_site_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_valid,
+                                         last_status, fail_count, last_latency_map, thresholds,
+                                         first_fail_time, check_error=check_error,
+                                         check_details=check_details)
 
             # Обработка self-monitoring сайтов (алерты с порогом 10 мин)
             for site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_valid in self_results:
-                _process_self_monitoring_result(site, curr_status, resp_time, ssl_d, dom_d, ssl_chain_valid,
-                                                last_status, fail_count, last_latency_map, first_fail_time)
+                with _SITE_STATE_LOCK:
+                    _process_self_monitoring_result(site, curr_status, resp_time, ssl_d, dom_d,
+                                                    ssl_chain_valid, last_status, fail_count,
+                                                    last_latency_map, first_fail_time)
 
             flush_batch()
             _persist_tls_marks(SITES)
@@ -3415,8 +3487,10 @@ async def test_screen(site_name: str, auth: bool = Depends(check_auth)):
 
 
 @app.get("/admin/login", response_class=HTMLResponse)
-def admin_login_page():
-    """Страница входа в админ-панель"""
+def admin_login_page(request: Request, admin_session: str = Cookie(None)):
+    """Страница входа в админ-панель; при действующей сессии — сразу в админку"""
+    if _admin_session_ok(request, admin_session):
+        return RedirectResponse("/admin/page", status_code=303)
     return """<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><title>Вход — Управление</title>
     <style>
@@ -3451,13 +3525,7 @@ def admin_login_handler(request: Request, response: Response, body=Depends(_json
         data = _json_data(body)
         pwd = data.get("password", "")
         if _admin_password_ok(pwd):
-            response.set_cookie(
-                key="admin_session",
-                value="authenticated_admin",
-                max_age=2592000,
-                httponly=True,
-                samesite="lax"
-            )
+            session_auth.issue(request, "admin", ADMIN_PASSWORD_HASH)
             return {"status": "ok"}
         return JSONResponse({"status": "error", "msg": "Invalid password"}, status_code=401)
     except Exception as e:
@@ -3467,7 +3535,7 @@ def admin_login_handler(request: Request, response: Response, body=Depends(_json
 @app.get("/admin/page", response_class=HTMLResponse)
 def admin_page(request: Request, response: Response, admin_session: str = Cookie(None)):
     """Страница управления сайтами (требует admin-пароль) + Self Monitoring"""
-    if admin_session != "authenticated_admin":
+    if not _admin_session_ok(request, admin_session):
         # HTML-редирект + удаление возможной stale cookie с secure=True
         return HTMLResponse("""<script>document.cookie='admin_session=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;';location.href='/admin/login';</script>""")
     try:
@@ -4069,7 +4137,7 @@ def _admin_page_inner(request, response):
         }
     }
     window.resolveIncident = async function(incidentId) {
-        if (!confirm('Закрыть инцидент #' + incidentId + '?')) return;
+        if (!confirm('Закрыть инцидент #' + incidentId + '?\n\nСайт будет отмечен как доступный: уйдут оповещения о восстановлении (Telegram, e-mail). Если следующая проверка снова не пройдёт, инцидент откроется по обычным правилам.')) return;
         try {
             const r = await fetch('/api/incidents/' + incidentId + '/resolve', {method: 'POST', credentials: 'include'});
             const data = await r.json();
@@ -4967,15 +5035,14 @@ def get_incidents(auth: bool = Depends(admin_auth)):
 
 
 @app.post("/api/incidents/{incident_id}/resolve")
-def resolve_incident_endpoint(incident_id: int, admin_session: str = Cookie(None)):
-    """Ручное закрытие инцидента по ID (требует admin-пароль)"""
-    if admin_session != "authenticated_admin":
+def resolve_incident_endpoint(incident_id: int, request: Request, admin_session: str = Cookie(None)):
+    """Ручное закрытие инцидента по ID (требует admin-пароль): сайт считается восстановленным"""
+    if not _admin_session_ok(request, admin_session):
         return JSONResponse({"status": "error", "msg": "Требуется авторизация в админке"}, status_code=401)
     try:
-        site = _db_incident_resolve_by_id(incident_id)
+        site = manual_resolve_incident(incident_id)
         if site:
-            _invalidate_dashboard_cache()
-            return {"status": "ok", "msg": f"Инцидент #{incident_id} закрыт"}
+            return {"status": "ok", "msg": f"Инцидент #{incident_id} закрыт, {site} отмечен как доступный"}
         return JSONResponse({"status": "error", "msg": "Инцидент не найден или уже закрыт"}, status_code=404)
     except Exception as e:
         return JSONResponse({"status": "error", "msg": str(e)}, status_code=500)

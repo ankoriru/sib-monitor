@@ -52,15 +52,19 @@ class CheckAuthTests(unittest.TestCase):
         token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode()
         request = mock.Mock()
         request.headers = {"Authorization": f"Basic {token}"}
+        request.scope = {}
         response = mock.Mock()
         with mock.patch.object(app, "AUTH_USERNAME", "sibur"), \
              mock.patch.object(app, "AUTH_PASSWORD_HASH", HASH):
-            return app.check_auth(request, response, None), response
+            return app.check_auth(request, response, None), request
 
     def test_correct_password_sets_cookie(self):
-        ok, response = self._call("sibur", PASSWORD)
+        ok, request = self._call("sibur", PASSWORD)
         self.assertTrue(ok)
-        response.set_cookie.assert_called_once()
+        cookies = request.scope[app.session_auth.SCOPE_KEY]
+        self.assertEqual(len(cookies), 1)
+        self.assertTrue(cookies[0].startswith(b"session_auth=v1.panel."))
+        self.assertIn(b"Max-Age=2592000", cookies[0])
 
     def test_wrong_password_reprompts_browser(self):
         for user, pwd in (("sibur", "wrong"), ("other", PASSWORD), ("sibur", "пароль")):
@@ -74,7 +78,7 @@ class CheckAuthTests(unittest.TestCase):
         cyr = "Пароль2026"
         cyr_hash = bcrypt.hashpw(cyr.encode(), bcrypt.gensalt(rounds=4)).decode()
         token = base64.b64encode(f"sibur:{cyr}".encode("utf-8")).decode()
-        request = mock.Mock(headers={"Authorization": f"Basic {token}"})
+        request = mock.Mock(headers={"Authorization": f"Basic {token}"}, scope={})
         with mock.patch.object(app, "AUTH_USERNAME", "sibur"), \
              mock.patch.object(app, "AUTH_PASSWORD_HASH", cyr_hash):
             self.assertTrue(app.check_auth(request, mock.Mock(), None))
