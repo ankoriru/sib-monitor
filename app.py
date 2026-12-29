@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.29-monitor.37"
+APP_VERSION = "2026.12.29-monitor.38"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -4137,7 +4137,7 @@ def _admin_page_inner(request, response):
         }
     }
     window.resolveIncident = async function(incidentId) {
-        if (!confirm('Закрыть инцидент #' + incidentId + '?\n\nСайт будет отмечен как доступный: уйдут оповещения о восстановлении (Telegram, e-mail). Если следующая проверка снова не пройдёт, инцидент откроется по обычным правилам.')) return;
+        if (!confirm('Закрыть инцидент #' + incidentId + '? Сайт будет отмечен как доступный: уйдут оповещения о восстановлении (Telegram, e-mail). Если следующая проверка снова не пройдёт, инцидент откроется по обычным правилам.')) return;
         try {
             const r = await fetch('/api/incidents/' + incidentId + '/resolve', {method: 'POST', credentials: 'include'});
             const data = await r.json();
