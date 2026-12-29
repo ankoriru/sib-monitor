@@ -42,7 +42,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 TELEGRAM_TOKEN = os.getenv("TG_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID")
 TZ_MOSCOW = pytz.timezone('Europe/Moscow')
-APP_VERSION = "2026.12.29-monitor.38"
+APP_VERSION = "2026.12.29-monitor.39"
 LATENCY_ALERT_THRESHOLD_SECONDS = 15
 # Задержка сообщается только после подтверждения: первая проверка дольше
 # LATENCY_ALERT_THRESHOLD_SECONDS, каждая следующая — дольше LATENCY_CONFIRM_THRESHOLD_SECONDS;
@@ -5634,74 +5634,185 @@ def index(auth: bool = Depends(check_auth)):
 
 
 
+# ============================================================================
+# ЭКРАН ЗАГРУЗКИ ДАШБОРДА (monitor.39): троббер «Мониторинг сайтов СИБУР», светлая тема.
+# Без внешних зависимостей (CDN, шрифты): показывается мгновенно и в закрытом контуре.
+# ============================================================================
+_LOADER_CSS = """
+#load-overlay{position:fixed;inset:0;z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:2rem 1.25rem;
+ background-color:#F4F7F9;background-image:radial-gradient(circle at 50% 42%,#FFFFFF 0%,#EEF5F6 54%,#E3EDF0 100%);color:#1B3641;
+ font-family:'Inter','Segoe UI',Roboto,-apple-system,BlinkMacSystemFont,sans-serif;overflow:hidden;transition:opacity .5s,visibility .5s}
+#load-overlay.hidden{opacity:0;visibility:hidden;pointer-events:none}
+#load-overlay .ld-grid{position:absolute;inset:0;pointer-events:none;background-size:48px 48px;
+ background-image:linear-gradient(to right,rgba(0,78,89,.06) 1px,transparent 1px),linear-gradient(to bottom,rgba(0,78,89,.06) 1px,transparent 1px);
+ mask-image:radial-gradient(circle at 50% 45%,black 18%,transparent 74%);-webkit-mask-image:radial-gradient(circle at 50% 45%,black 18%,transparent 74%)}
+#load-overlay .ld-particles{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+#load-overlay .ld-particle{position:absolute;border-radius:50%;background:#00A59B;opacity:0;animation:ldFloat var(--dur,9s) ease-in-out infinite;animation-delay:var(--delay,0s)}
+@keyframes ldFloat{0%,100%{transform:translateY(0) scale(.8);opacity:0}50%{transform:translateY(-24px) scale(1.15);opacity:var(--max-op,.22)}}
+#load-overlay .ld-stage{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center}
+#load-overlay .ld-radar{position:relative;width:240px;height:240px;display:flex;align-items:center;justify-content:center;margin-bottom:1.5rem}
+@media (min-width:640px){#load-overlay .ld-radar{width:276px;height:276px}}
+#load-overlay .ld-glow{position:absolute;width:190px;height:190px;border-radius:50%;background:radial-gradient(circle,rgba(0,165,155,.16) 0%,transparent 72%);
+ filter:blur(20px);animation:ldGlow 3.6s ease-in-out infinite;pointer-events:none}
+@keyframes ldGlow{0%,100%{transform:scale(.94);opacity:.65}50%{transform:scale(1.12);opacity:1}}
+#load-overlay svg.ld-svg{width:100%;height:100%;position:relative;z-index:1;overflow:visible}
+#load-overlay .ld-spin-slow{transform-origin:140px 140px;animation:ldCW 20s linear infinite}
+#load-overlay .ld-spin-ccw{transform-origin:140px 140px;animation:ldCCW 10s linear infinite}
+#load-overlay .ld-spin-fast{transform-origin:140px 140px;animation:ldCW 4.8s linear infinite}
+#load-overlay .ld-sweep{transform-origin:140px 140px;animation:ldCW 3.6s linear infinite}
+#load-overlay .ld-orbit-a{transform-origin:140px 140px;animation:ldCW 8s linear infinite}
+#load-overlay .ld-orbit-b{transform-origin:140px 140px;animation:ldCCW 12s linear infinite}
+@keyframes ldCW{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+@keyframes ldCCW{from{transform:rotate(360deg)}to{transform:rotate(0deg)}}
+#load-overlay .ld-hex{transform-origin:140px 140px;animation:ldBreath 3.4s ease-in-out infinite}
+@keyframes ldBreath{0%,100%{transform:scale(1);opacity:.9}50%{transform:scale(1.035);opacity:1}}
+#load-overlay .ld-ecg{stroke-dasharray:120;stroke-dashoffset:120;animation:ldEcg 2.2s cubic-bezier(.4,0,.2,1) infinite}
+@keyframes ldEcg{0%{stroke-dashoffset:120;opacity:.25}45%{stroke-dashoffset:0;opacity:1}80%{stroke-dashoffset:-120;opacity:.85}100%{stroke-dashoffset:-120;opacity:0}}
+#load-overlay .ld-ping{transform-box:fill-box;transform-origin:center;animation:ldPing 2.5s ease-out infinite}
+#load-overlay .ld-ping-1{animation-delay:.85s}
+#load-overlay .ld-ping-2{animation-delay:1.7s}
+@keyframes ldPing{0%{transform:scale(1);opacity:.7}75%,100%{transform:scale(3.2);opacity:0}}
+#load-overlay .ld-text{text-align:center;max-width:28rem;width:100%;padding:0 .5rem}
+#load-overlay .ld-chip{display:inline-flex;align-items:center;gap:.5rem;padding:.25rem .75rem;border-radius:999px;font-size:11px;font-weight:600;
+ letter-spacing:.1em;text-transform:uppercase;margin-bottom:.75rem;border:1px solid rgba(0,165,155,.25);color:#004E59;background:rgba(0,165,155,.07)}
+#load-overlay .ld-chip-dot{width:6px;height:6px;border-radius:50%;background:#00A59B;animation:ldDot 2s cubic-bezier(.4,0,.6,1) infinite}
+@keyframes ldDot{50%{opacity:.5}}
+#load-overlay .ld-title{font-size:1.5rem;line-height:2rem;font-weight:700;letter-spacing:-.025em;margin:0 0 .5rem;
+ background:linear-gradient(90deg,#1B3641 0%,#004E59 42%,#00A59B 72%,#1B3641 100%);background-size:220% auto;
+ -webkit-background-clip:text;background-clip:text;color:transparent;animation:ldShimmer 6s linear infinite}
+@media (min-width:640px){#load-overlay .ld-title{font-size:1.875rem;line-height:2.25rem}}
+@keyframes ldShimmer{to{background-position:220% center}}
+#load-overlay .ld-status{font-size:.875rem;color:#4D6A75;height:1.5rem;margin:0 0 1.25rem;transition:opacity .3s,transform .3s}
+#load-overlay .ld-status.fade-out{opacity:0;transform:translateY(-4px)}
+#load-overlay .ld-progress{width:100%;max-width:20rem;margin:0 auto}
+#load-overlay .ld-track{position:relative;height:5px;border-radius:999px;background:rgba(0,78,89,.1);overflow:hidden}
+#load-overlay .ld-fill{position:relative;height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#004E59,#00A59B,#00C9B7);
+ transition:width .35s cubic-bezier(.22,1,.36,1)}
+#load-overlay .ld-fill::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.65),transparent);
+ animation:ldBar 1.8s ease-in-out infinite}
+@keyframes ldBar{0%{transform:translateX(-100%)}100%{transform:translateX(100%)}}
+#load-overlay .ld-meta{display:flex;align-items:center;justify-content:space-between;margin-top:.5rem;font-size:.75rem;font-weight:500;color:#4D6A75}
+#load-overlay .ld-pct{font-family:'JetBrains Mono',Consolas,monospace;font-weight:600;color:#004E59}
+@media (prefers-reduced-motion:reduce){#load-overlay *{animation:none!important}}
+"""
+
+_LOADER_HTML = """<div id="load-overlay" role="status" aria-live="polite">
+<div class="ld-grid"></div><div class="ld-particles" id="ld-particles"></div>
+<div class="ld-stage">
+<div class="ld-radar"><div class="ld-glow"></div>
+<svg viewBox="0 0 280 280" class="ld-svg" role="img" aria-label="Загрузка: Мониторинг сайтов СИБУР">
+<defs>
+<linearGradient id="ldSiburGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#004E59"/><stop offset="55%" stop-color="#00A59B"/><stop offset="100%" stop-color="#00C9B7"/></linearGradient>
+<linearGradient id="ldSweepGrad" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#00B5A5" stop-opacity="0"/><stop offset="100%" stop-color="#00B5A5" stop-opacity="0.22"/></linearGradient>
+<radialGradient id="ldCoreGrad" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/><stop offset="100%" stop-color="#EBF6F5" stop-opacity="0.88"/></radialGradient>
+</defs>
+<g class="ld-spin-slow">
+<circle cx="140" cy="140" r="122" fill="none" stroke="#004E59" stroke-opacity="0.14" stroke-width="1" stroke-dasharray="3 9"/>
+<circle cx="140" cy="140" r="114" fill="none" stroke="#00A59B" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="28 62 12 42" stroke-linecap="round"/>
+</g>
+<g class="ld-spin-ccw"><circle cx="140" cy="140" r="96" fill="none" stroke="url(#ldSiburGrad)" stroke-opacity="0.65" stroke-width="2" stroke-dasharray="88 120 40 90" stroke-linecap="round"/></g>
+<g class="ld-sweep"><path d="M140,140 L140,48 A92,92 0 0,1 219,94 Z" fill="url(#ldSweepGrad)"/><line x1="140" y1="140" x2="140" y2="48" stroke="#00A59B" stroke-width="1.4" stroke-opacity="0.6"/></g>
+<g class="ld-spin-fast"><circle cx="140" cy="140" r="76" fill="none" stroke="#00B5A5" stroke-opacity="0.45" stroke-width="1.25" stroke-dasharray="24 58" stroke-linecap="round"/></g>
+<g class="ld-hex">
+<polygon points="140,78 193.7,109 193.7,171 140,202 86.3,171 86.3,109" fill="none" stroke="url(#ldSiburGrad)" stroke-opacity="0.35" stroke-width="1.35"/>
+<polygon points="140,94 179.8,117 179.8,163 140,186 100.2,163 100.2,117" fill="url(#ldCoreGrad)" stroke="url(#ldSiburGrad)" stroke-width="2"/>
+<circle cx="140" cy="78" r="2.8" fill="#00A59B"/><circle cx="193.7" cy="109" r="2.8" fill="#004E59"/><circle cx="193.7" cy="171" r="2.8" fill="#00C9B7"/>
+<circle cx="140" cy="202" r="2.8" fill="#004E59"/><circle cx="86.3" cy="171" r="2.8" fill="#00A59B"/><circle cx="86.3" cy="109" r="2.8" fill="#00C9B7"/>
+</g>
+<g class="ld-orbit-a">
+<circle cx="140" cy="44" r="4" fill="#00C9B7" class="ld-ping"/><circle cx="140" cy="44" r="4" fill="#00A59B"/>
+<circle cx="140" cy="236" r="3" fill="#00A59B" class="ld-ping ld-ping-1"/><circle cx="140" cy="236" r="3" fill="#004E59"/>
+</g>
+<g class="ld-orbit-b"><circle cx="24" cy="140" r="3.5" fill="#00C9B7" class="ld-ping ld-ping-2"/><circle cx="24" cy="140" r="3.5" fill="#00A59B"/></g>
+<g>
+<path d="M108,140 L124,140 L130,126 L138,156 L146,120 L153,146 L158,140 L172,140" fill="none" stroke="#00A59B" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="ld-ecg"/>
+<path d="M108,140 L124,140 L130,126 L138,156 L146,120 L153,146 L158,140 L172,140" fill="none" stroke="#004E59" stroke-opacity="0.16" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg></div>
+<div class="ld-text">
+<div class="ld-chip"><span class="ld-chip-dot"></span><span>Системная телеметрия</span></div>
+<h1 class="ld-title">Мониторинг сайтов СИБУР</h1>
+<p id="load-sub" class="ld-status">Инициализация модулей мониторинга...</p>
+<div class="ld-progress"><div class="ld-track"><div id="load-fill" class="ld-fill"></div></div>
+<div class="ld-meta"><span id="load-badge">Инициализация</span><span id="load-pct" class="ld-pct">0%</span></div></div>
+</div></div></div>"""
+
+_LOADER_JS = """(function(){
+    document.write('<style>' + window.__LD_CSS + '</style>' + window.__LD_HTML);
+    var box = document.getElementById('ld-particles');
+    for (var i = 0; box && i < 20; i++) {
+        var d = document.createElement('span'), s = (Math.random() * 2.4 + 1.4).toFixed(1);
+        d.className = 'ld-particle';
+        d.style.width = s + 'px'; d.style.height = s + 'px';
+        d.style.left = (Math.random() * 100) + '%'; d.style.top = (Math.random() * 100) + '%';
+        d.style.setProperty('--dur', (Math.random() * 6 + 6).toFixed(1) + 's');
+        d.style.setProperty('--delay', (Math.random() * 5).toFixed(1) + 's');
+        d.style.setProperty('--max-op', (Math.random() * 0.2 + 0.08).toFixed(2));
+        box.appendChild(d);
+    }
+    var phases = [
+        {t: 0,   s: 'Инициализация модулей мониторинга...', b: 'Инициализация'},
+        {t: 14,  s: 'Проверка доступности контуров...',     b: 'Проверка'},
+        {t: 38,  s: 'Синхронизация метрик Health Check...', b: 'Синхронизация'},
+        {t: 65,  s: 'Подготовка дашборда...',               b: 'Подготовка'},
+        {t: 100, s: 'Готово',                               b: 'Активно'}
+    ];
+    var fill = document.getElementById('load-fill'), pct = document.getElementById('load-pct'),
+        sub = document.getElementById('load-sub'), badge = document.getElementById('load-badge');
+    var progress = 0, target = 14, shown = -1;
+    function setProg(p) {
+        progress = Math.min(100, Math.max(0, p));
+        if (fill) fill.style.width = progress + '%';
+        if (pct) pct.textContent = Math.round(progress) + '%';
+        for (var i = phases.length - 1; i >= 0; i--) {
+            if (progress >= phases[i].t) {
+                if (i !== shown && sub) {
+                    shown = i;
+                    var ph = phases[i];
+                    sub.classList.add('fade-out');
+                    setTimeout(function(){ sub.textContent = ph.s; if (badge) badge.textContent = ph.b; sub.classList.remove('fade-out'); }, 220);
+                }
+                break;
+            }
+        }
+    }
+    // Прогресс плавно идёт к 89%, пока сервер собирает данные; 100% — когда пришёл дашборд.
+    var targets = [14, 38, 65, 89], ti = 0;
+    function advance() { if (ti < targets.length) { target = targets[ti++]; setTimeout(advance, 1200 + Math.random() * 400); } }
+    function tick() {
+        if (progress < target) setProg(progress + Math.max(0.3, (target - progress) * 0.06));
+        if (progress < 100) requestAnimationFrame(tick);
+    }
+    setProg(0); advance(); requestAnimationFrame(tick);
+    window.__setLoadProg = setProg;
+    /* Safety hide */
+    setTimeout(function(){
+        var o = document.getElementById('load-overlay');
+        if (o && !o.classList.contains('hidden')) { setProg(100); o.classList.add('hidden'); setTimeout(function(){ o.remove(); }, 600); }
+    }, 8000);
+})();"""
+
+
+def _loader_script() -> str:
+    """<script>, который мгновенно рисует экран загрузки (до прихода данных дашборда)."""
+    def js_str(s):
+        return json.dumps(" ".join(s.split()), ensure_ascii=False).replace("</", "<\\/")
+    return ("<script>\n    window.__LD_CSS = " + js_str(_LOADER_CSS) + "; window.__LD_HTML = "
+            + js_str(_LOADER_HTML) + ";\n    "
+            + _LOADER_JS + "\n    </script>")
+
+
+# Логотип в заголовке панели (monitor.39): гексагональный радар, векторный (SVG), без внешних файлов.
+_APP_LOGO_SVG = '<svg class="app-logo" style="flex-shrink:0; width:1.25em; height:1.25em" viewBox="0 0 100 100" width="40" height="40" role="img" aria-label="Мониторинг сайтов" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="lgSw" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6FD3E6" stop-opacity=".55"/><stop offset="1" stop-color="#9BDB82" stop-opacity=".35"/></linearGradient></defs><polygon points="50,50 50.0,20.0 76.0,35.0 76.0,65.0" fill="url(#lgSw)"/><g stroke="#A9DCE0" stroke-width="2"><line x1="50" y1="50" x2="50.0" y2="8.0"/><line x1="50" y1="50" x2="86.4" y2="29.0"/><line x1="50" y1="50" x2="86.4" y2="71.0"/><line x1="50" y1="50" x2="50.0" y2="92.0"/><line x1="50" y1="50" x2="13.6" y2="71.0"/><line x1="50" y1="50" x2="13.6" y2="29.0"/></g><polygon points="50.0,6.0 88.1,28.0 88.1,72.0 50.0,94.0 11.9,72.0 11.9,28.0" fill="none" stroke="#0E6B72" stroke-width="3.8" stroke-linejoin="round"/><polygon points="50.0,20.0 76.0,35.0 76.0,65.0 50.0,80.0 24.0,65.0 24.0,35.0" fill="none" stroke="#1F8C93" stroke-width="3" stroke-linejoin="round"/><polygon points="50.0,31.0 66.5,40.5 66.5,59.5 50.0,69.0 33.5,59.5 33.5,40.5" fill="none" stroke="#2A9BA0" stroke-width="2.6" stroke-linejoin="round"/><polygon points="50.0,41.0 57.8,45.5 57.8,54.5 50.0,59.0 42.2,54.5 42.2,45.5" fill="none" stroke="#2A9BA0" stroke-width="2.4" stroke-linejoin="round"/><g stroke="#0E6B72" stroke-width="2"><circle cx="50.0" cy="20.0" r="4.2" fill="#6FD3E6"/><circle cx="24.0" cy="35.0" r="4.2" fill="#9BDB82"/><circle cx="24.0" cy="65.0" r="4.2" fill="#6FD3E6"/><circle cx="50.0" cy="80.0" r="4.2" fill="#9BDB82"/><circle cx="76.0" cy="65.0" r="4.2" fill="#6FD3E6"/></g><circle cx="37.0" cy="27.5" r="2" fill="#9BDB82"/><circle cx="24.0" cy="50.0" r="2" fill="#4FC3D6"/><circle cx="76.0" cy="50.0" r="2" fill="#9BDB82"/><line x1="50" y1="50" x2="74.8" y2="22.5" stroke="#0E6B72" stroke-width="3.6" stroke-linecap="round"/><circle cx="50" cy="50" r="5" fill="#0E6B72"/></svg>'
+
+
 def _build_head() -> str:
     """HTML <head> + inline spinner + CSS — отправляется мгновенно (streaming), без SQL.
     Разделено от body чтобы троббер показался ДО загрузки данных."""
     return (
         """<html><head><meta charset="UTF-8"><title>Мониторинг сайтов</title>"""
-        """<!-- CRITICAL: instant loading spinner -->
-    <script>
-    (function(){
-        var CIRC = 251.2;
-        document.write(
-            '<style>'+
-            '#load-overlay{position:fixed;top:0;left:0;width:100%;height:100%;background:#fff;'+
-            'z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:center;'+
-            'transition:opacity .5s,visibility .5s}'+
-            '#load-overlay.hidden{opacity:0;visibility:hidden;pointer-events:none}'+
-            '.load-spinner{position:relative;width:100px;height:100px;margin-bottom:25px}'+
-            '.load-spinner svg{width:100px;height:100px;transform:rotate(-90deg)}'+
-            '.load-spinner .track{fill:none;stroke:#e2e8f0;stroke-width:6}'+
-            '.load-spinner .fill{fill:none;stroke:#00717a;stroke-width:6;stroke-linecap:round;'+
-            'stroke-dasharray:'+CIRC+';stroke-dashoffset:'+CIRC+';transition:stroke-dashoffset .3s}'+
-            '.load-pct{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);'+
-            'font-size:22px;font-weight:700;color:#00717a;font-family:Segoe UI,sans-serif}'+
-            '.load-label{font-size:15px;color:#475569;font-weight:500;margin-top:5px}'+
-            '.load-sub{font-size:12px;color:#94a3b8;margin-top:6px}'+
-            '</style>'+
-            '<div id="load-overlay">'+
-            '<div class="load-spinner">'+
-            '<svg viewBox="0 0 100 100">'+
-            '<circle class="track" cx="50" cy="50" r="40"/>'+
-            '<circle class="fill" id="load-fill" cx="50" cy="50" r="40"/>'+
-            '</svg><div class="load-pct" id="load-pct">0%</div></div>'+
-            '<div class="load-label">Опрос объектов мониторинга</div>'+
-            '<div class="load-sub" id="load-sub">Инициализация</div></div>'
-        );
-        var progress = 0, target = 5;
-        var phases = [
-            {t:15,s:'Загрузка статусов сайтов'},{t:35,s:'Сбор метрик доступности'},
-            {t:55,s:'Анализ SSL-сертификатов'},{t:70,s:'Загрузка истории инцидентов'},
-            {t:88,s:'Формирование интерфейса'},{t:100,s:'Готово'}
-        ];
-        var fill = null, pctTxt = null, subTxt = null;
-        function findEl() {
-            if (!fill) { fill = document.getElementById('load-fill'); pctTxt = document.getElementById('load-pct'); subTxt = document.getElementById('load-sub'); }
-        }
-        function setProg(p) {
-            progress = Math.min(100, Math.max(0, p));
-            findEl();
-            if (fill) fill.style.strokeDashoffset = CIRC - (progress/100)*CIRC;
-            if (pctTxt) pctTxt.textContent = Math.round(progress)+'%';
-            for (var i = phases.length-1; i>=0; i--) { if (progress >= phases[i].t) { if (subTxt) subTxt.textContent = phases[i].s; break; } }
-        }
-        function tick() {
-            if (progress < target) { var step = Math.max(0.3, (target-progress)*0.06); setProg(progress+step); }
-            if (progress < 100) requestAnimationFrame(tick);
-        }
-        var phaseIdx = 0;
-        function advance() {
-            if (phaseIdx < phases.length) { target = phases[phaseIdx].t; phaseIdx++; setTimeout(advance, 250+Math.random()*400); }
-        }
-        setProg(0); requestAnimationFrame(tick); setTimeout(advance, 100);
-        window.__setLoadProg = setProg;
-        /* Safety hide */
-        setTimeout(function(){
-            var o = document.getElementById('load-overlay');
-            if (o && !o.classList.contains('hidden')) { setProg(100); o.classList.add('hidden'); setTimeout(function(){o.remove();},600); }
-        }, 8000);
-    })();
-    </script>"""
+        """<!-- CRITICAL: instant loading screen (monitor.39) -->"""
+        + _loader_script() +
         """<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <style>
         body { font-family: 'Segoe UI', sans-serif; background: #f8fafc;
@@ -5929,8 +6040,8 @@ def _build_body(data: dict) -> str:
     H.append(f"""<div id="toast" class="toast"></div>
     <div class="container">
         <div style="display:flex; justify-content:space-between;
-                     align-items:center; margin-bottom:20px;">
-            <div><h1 style="color:#00717a; margin:0;">📊 Мониторинг сайтов</h1>
+                     align-items:center; gap:12px; margin-bottom:20px;">
+            <div><h1 style="color:#00717a; margin:0; display:flex; align-items:center; gap:10px; font-size:clamp(1.2rem, 5.5vw, 2em);">{_APP_LOGO_SVG}<span>Мониторинг сайтов</span></h1>
                 <small style="color:#64748b;">Версия {APP_VERSION}</small></div>
             <button class="refresh-btn" onclick="location.reload()">
                 🔄 Обновить: {now_msk}

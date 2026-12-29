@@ -42,3 +42,34 @@ class AdminPageJsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("node"), "нужен node для проверки синтаксиса JS")
+class LoaderJsTests(unittest.TestCase):
+    """monitor.39: экран загрузки дашборда — корректный JS, без внешних зависимостей."""
+
+    def test_loader_script_parses_and_keeps_contract(self):
+        head = app._build_head()
+        start = head.index("<script>") + len("<script>")
+        js = head[start:head.index("</script>", start)]
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(js)
+        res = subprocess.run(["node", "--check", f.name], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr[:500])
+        for marker in ("load-overlay", "load-fill", "load-pct", "__setLoadProg", "Мониторинг сайтов СИБУР"):
+            self.assertIn(marker, js)
+        self.assertNotIn("tailwindcss", js)
+        self.assertNotIn("fonts.googleapis", js)
+
+
+class HeaderLogoTests(unittest.TestCase):
+    """monitor.39: в заголовке панели — векторный логотип вместо эмодзи 📊."""
+
+    def test_header_uses_svg_logo(self):
+        import sys, os
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_check_diagnostics import dashboard_fixture
+        html = app._build_body(dashboard_fixture())
+        self.assertIn('class="app-logo"', html)
+        self.assertIn("<span>Мониторинг сайтов</span>", html)
+        self.assertNotIn("📊 Мониторинг сайтов", html)
